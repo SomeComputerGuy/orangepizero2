@@ -303,6 +303,10 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   still works.
 - The display engine behind the IOMMU: no IOMMU faults over console use, a 1080p60 mode change, 4K HEVC decoding
   (frames match the reference) and 4K HEVC playback on the TV.
+- Watchdog resets with the fixed TF-A on the SD card: 18 of 18 clean resets (the old firmware panicked in 13 of
+  13); the SD card now carries the fixed bootloader.
+- DRAM training after a hot reboot: the write-leveling failures come from the watchdog (warm) reset, not from
+  the heat (26 of 52 hot watchdog resets needed the retry, 0 of 17 power cuts); root cause being worked on.
 - CPU hotplug with the deep idle state: 5000 of 5000 cycles with the fixed TF-A (the old code reset the board in 3
   of 3 runs), 12 of 12 clean first core start-ups, 50 of 50 suspend cycles.
 
@@ -313,13 +317,14 @@ end-to-end printing.
 
 ## Upstream status
 
-As of 2026-11-20.
+As of 2026-11-21.
 
 - Linux kernel, applied: the H616 EMAC 25 MHz and S/PDIF clock fixes (sunxi clk-for-7.5).
 - Linux kernel, sent and waiting: Zero2 device tree fixes and GPU frequency scaling (v3), SPI dual read (v2), Ethernet jumbo frames (v2), an Ethernet driver error-path fix, an stmmac receive fix
   (reviewed), panfrost long-running jobs (v3), crypto AES-XTS (v2), a P-521 elliptic curve fix, an H616 PLL gate
   fix, I2C EEPROM-target autoload, cedrus VP8 fix, nine generic cedrus fixes, a vt screen buffer allocation fix,
-  Zero2 SPI NOR dual read (v3). Sent as RFC: MPEG-1 decoding for cedrus with a v4l-utils companion. On hold at a maintainer's request until the H616 display
+  Zero2 SPI NOR dual read (v3), MPEG-1 decoding for cedrus (v2, with a v4l-utils companion), a panfrost MMU
+  interrupt mask fix, a dwmac-sun8i maximum MTU fix (a reviewer question is being answered). On hold at a maintainer's request until the H616 display
   driver is merged: an IOMMU fault-report fix.
 - TF-A: H616 CPU idle and suspend, Gerrit changes 56325 and 56326, in review; watchdog restart on reset,
   Gerrit 56720, sent.
@@ -331,7 +336,8 @@ As of 2026-11-20.
   #11376, #11377, #11422, #11317, #11352 and #11378 are merged, and the WiFi/Bluetooth fixes of #11318 and #11319 went in through
   armbian/uwe5622#31; #11314, #11321, #11390 (approved) and #11434 (U-Boot environment in the SPI flash) are
   open.
-- Driver repositories: xradio#33 and rtl8189ES_linux#11 are open.
+- Driver repositories: xradio#33, rtl8189ES_linux#11 and #12, and armbian/uwe5622#37 and #38 (WiFi firmware
+  restart recovery) are open; armbian/uwe5622#35 and #36 are merged.
 - Mesa and GStreamer: nothing sent.
 
 ## Repository contents

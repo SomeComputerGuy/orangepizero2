@@ -298,6 +298,9 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   being rechecked.
 - Video playback through GStreamer on the TV: with two kmssink fixes the picture is right in all 7 cases;
   1080p H.264 and VP9 play at full rate, 4K HEVC is far too slow (being fixed) and 1080p60 MJPEG drops a few frames.
+  10-bit 4K VP9 now goes to the screen as the decoder's compressed (AFBC) frames: 4K60 at full rate with no
+  dropped frames and the picture right, using 240 MB instead of 590 MB (tested with a development build of the
+  GStreamer patches; the packages are not rebuilt yet). 10-bit 4K HEVC shows the right picture but is still slow.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.

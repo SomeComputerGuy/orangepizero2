@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 26 Nov 2026 08:08:17 +0000
+Subject: [PATCH 301/304] kmssink: Scan out AFBC formats that have no video
+ format
+
+DRM_FORMAT_YUV420_8BIT and DRM_FORMAT_YUV420_10BIT exist only with a
+modifier (AFBC) and have no GstVideoFormat. Offer them as DMA_DRM caps
+when a plane lists them with a non-linear modifier, and import such
+buffers as one plane with the fourcc from the caps. They can't be
+copied, so there is no fallback copy and no drain copy for them.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/kms/gstkmsallocator.c | 15 ++++-----
+ sys/kms/gstkmsallocator.h |  1 +
+ sys/kms/gstkmssink.c      | 69 ++++++++++++++++++++++++++-------------
+ sys/kms/gstkmsutils.c     | 14 ++++++++
+ sys/kms/gstkmsutils.h     |  1 +
+ 5 files changed, 69 insertions(+), 31 deletions(-)
+
+diff --git a/sys/kms/gstkmsallocator.c b/sys/kms/gstkmsallocator.c
+index 15a5c8d..ab24751 100644
+--- a/sys/kms/gstkmsallocator.c
++++ b/sys/kms/gstkmsallocator.c
+@@ -350,11 +350,10 @@ gst_kms_allocator_new (int fd)
+ static gboolean
+ gst_kms_allocator_add_fb (GstKMSAllocator * alloc, GstKMSMemory * kmsmem,
+     gsize in_offsets[GST_VIDEO_MAX_PLANES], GstVideoInfo * vinfo,
+-    guint64 modifier, guint32 bo_handles[4])
++    guint32 fmt, gint num_planes, guint64 modifier, guint32 bo_handles[4])
+ {
+   gint i, ret;
+-  gint num_planes = GST_VIDEO_INFO_N_PLANES (vinfo);
+-  guint32 w, h, fmt;
++  guint32 w, h;
+   guint32 pitches[4] = { 0, };
+   guint32 offsets[4] = { 0, };
+ 
+@@ -363,7 +362,6 @@ gst_kms_allocator_add_fb (GstKMSAllocator * alloc, GstKMSMemory * kmsmem,
+ 
+   w = GST_VIDEO_INFO_WIDTH (vinfo);
+   h = GST_VIDEO_INFO_HEIGHT (vinfo);
+-  fmt = gst_drm_format_from_video (GST_VIDEO_INFO_FORMAT (vinfo));
+ 
+   for (i = 0; i < num_planes; i++) {
+     pitches[i] = GST_VIDEO_INFO_PLANE_STRIDE (vinfo, i);
+@@ -424,7 +422,8 @@ gst_kms_allocator_bo_alloc (GstAllocator * allocator, GstVideoInfo * vinfo)
+     bo_handle[i] = gst_drm_dumb_memory_get_handle (kmsmem->bo);
+ 
+   if (!gst_kms_allocator_add_fb (alloc, kmsmem, vinfo->offset, vinfo,
+-          DRM_FORMAT_MOD_LINEAR, bo_handle))
++          gst_drm_format_from_video (GST_VIDEO_INFO_FORMAT (vinfo)),
++          GST_VIDEO_INFO_N_PLANES (vinfo), DRM_FORMAT_MOD_LINEAR, bo_handle))
+     goto fail;
+ 
+   return mem;
+@@ -438,7 +437,7 @@ fail:
+ GstKMSMemory *
+ gst_kms_allocator_dmabuf_import (GstAllocator * allocator, gint * prime_fds,
+     gint n_planes, gsize offsets[GST_VIDEO_MAX_PLANES],
+-    GstVideoInfo * vinfo, guint64 modifier)
++    GstVideoInfo * vinfo, guint32 fourcc, guint64 modifier)
+ {
+   GstKMSAllocator *alloc;
+   GstKMSMemory *kmsmem;
+@@ -461,8 +460,8 @@ gst_kms_allocator_dmabuf_import (GstAllocator * allocator, gint * prime_fds,
+       goto import_fd_failed;
+   }
+ 
+-  if (!gst_kms_allocator_add_fb (alloc, kmsmem, offsets, vinfo,
+-          modifier, gem_handle))
++  if (!gst_kms_allocator_add_fb (alloc, kmsmem, offsets, vinfo, fourcc,
++          n_planes, modifier, gem_handle))
+     goto failed;
+ 
+ done:
+diff --git a/sys/kms/gstkmsallocator.h b/sys/kms/gstkmsallocator.h
+index 252689e..fa99294 100644
+--- a/sys/kms/gstkmsallocator.h
++++ b/sys/kms/gstkmsallocator.h
+@@ -86,6 +86,7 @@ GstKMSMemory* gst_kms_allocator_dmabuf_import (GstAllocator *allocator,
+                                                gint n_planes,
+                                                gsize offsets[GST_VIDEO_MAX_PLANES],
+                                                GstVideoInfo *vinfo,
++                                               guint32 fourcc,
+                                                guint64 modifier);
+ 
+ GstMemory*    gst_kms_allocator_dmabuf_export (GstAllocator *allocator,
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index 623c885..530462d 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -988,7 +988,8 @@ configure_mode_setting (GstKMSSink * self, GstVideoInfo * vinfo)
+   if (!mode)
+     goto mode_failed;
+ 
+-  if (self->plane_is_primary) {
++  if (self->plane_is_primary &&
++      GST_VIDEO_INFO_FORMAT (vinfo) != GST_VIDEO_FORMAT_DMA_DRM) {
+     kmsmem = (GstKMSMemory *) gst_kms_allocator_bo_alloc (self->allocator,
+         vinfo);
+   } else {
+@@ -1168,13 +1169,19 @@ create_dma_drm_caps (GstKMSSink * self, guint32 fourcc, GArray * formats,
+     if (fourcc != g_array_index (formats, guint32, i))
+       continue;
+ 
+-    /* Skip the unrecognized fourcc. */
+-    if (gst_video_dma_drm_fourcc_to_format (fourcc) == GST_VIDEO_FORMAT_UNKNOWN)
+-      continue;
++    if (gst_drm_format_is_opaque (fourcc)) {
++      if (g_array_index (modifiers, guint64, i) == DRM_FORMAT_MOD_LINEAR)
++        continue;
++    } else {
++      /* Skip the unrecognized fourcc. */
++      if (gst_video_dma_drm_fourcc_to_format (fourcc) ==
++          GST_VIDEO_FORMAT_UNKNOWN)
++        continue;
+ 
+-    /* Skip the unrecognized fourcc by ourself. */
+-    if (gst_video_format_from_drm (fourcc) == GST_VIDEO_FORMAT_UNKNOWN)
+-      continue;
++      /* Skip the unrecognized fourcc by ourself. */
++      if (gst_video_format_from_drm (fourcc) == GST_VIDEO_FORMAT_UNKNOWN)
++        continue;
++    }
+ 
+     drm_fmt = gst_video_dma_drm_fourcc_to_string (fourcc,
+         g_array_index (modifiers, guint64, i));
+@@ -2204,21 +2211,26 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+ 
+     /* Convert the dma to traditional video info */
+     video_format = gst_video_format_from_drm (vinfo_drm.drm_fourcc);
+-    if (video_format == GST_VIDEO_FORMAT_UNKNOWN)
+-      goto invalid_format;
++    if (video_format == GST_VIDEO_FORMAT_UNKNOWN) {
++      /* Kept as DMA_DRM: only imported, the video meta gives the layout */
++      if (!gst_drm_format_is_opaque (vinfo_drm.drm_fourcc))
++        goto invalid_format;
+ 
+-    if (!gst_video_info_set_format (&tmp_info, video_format,
+-            GST_VIDEO_INFO_WIDTH (&vinfo_drm.vinfo),
+-            GST_VIDEO_INFO_HEIGHT (&vinfo_drm.vinfo)))
+-      goto invalid_format;
+-
+-    vinfo = vinfo_drm.vinfo;
+-    vinfo.finfo = tmp_info.finfo;
+-    for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
+-      vinfo.stride[i] = tmp_info.stride[i];
+-    for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
+-      vinfo.offset[i] = tmp_info.offset[i];
+-    vinfo.size = tmp_info.size;
++      vinfo = vinfo_drm.vinfo;
++    } else {
++      if (!gst_video_info_set_format (&tmp_info, video_format,
++              GST_VIDEO_INFO_WIDTH (&vinfo_drm.vinfo),
++              GST_VIDEO_INFO_HEIGHT (&vinfo_drm.vinfo)))
++        goto invalid_format;
++
++      vinfo = vinfo_drm.vinfo;
++      vinfo.finfo = tmp_info.finfo;
++      for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
++        vinfo.stride[i] = tmp_info.stride[i];
++      for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
++        vinfo.offset[i] = tmp_info.offset[i];
++      vinfo.size = tmp_info.size;
++    }
+   } else {
+     if (!gst_video_info_from_caps (&vinfo, caps))
+       goto invalid_format;
+@@ -2551,7 +2563,10 @@ gst_kms_sink_import_dmabuf (GstKMSSink * self, GstBuffer * inbuf,
+   if (!gst_is_dmabuf_memory (gst_buffer_peek_memory (inbuf, 0)))
+     return FALSE;
+ 
+-  n_planes = GST_VIDEO_INFO_N_PLANES (&self->vinfo);
++  if (GST_VIDEO_INFO_FORMAT (&self->vinfo) == GST_VIDEO_FORMAT_DMA_DRM)
++    n_planes = 1;               /* gst_drm_format_is_opaque() */
++  else
++    n_planes = GST_VIDEO_INFO_N_PLANES (&self->vinfo);
+   n_mem = gst_buffer_n_memory (inbuf);
+   meta = gst_buffer_get_video_meta (inbuf);
+ 
+@@ -2610,7 +2625,8 @@ gst_kms_sink_import_dmabuf (GstKMSSink * self, GstBuffer * inbuf,
+       prime_fds[1], prime_fds[2], prime_fds[3]);
+ 
+   kmsmem = gst_kms_allocator_dmabuf_import (self->allocator, prime_fds,
+-      n_planes, mems_skip, &self->vinfo, self->vinfo_drm.drm_modifier);
++      n_planes, mems_skip, &self->vinfo, self->vinfo_drm.drm_fourcc,
++      self->vinfo_drm.drm_modifier);
+   if (!kmsmem)
+     return FALSE;
+ 
+@@ -2680,6 +2696,13 @@ gst_kms_sink_copy_to_dumb_buffer (GstKMSSink * self, GstVideoInfo * vinfo,
+   gboolean success;
+   GstBuffer *buf = NULL;
+ 
++  /* gst_drm_format_is_opaque() */
++  if (GST_VIDEO_INFO_FORMAT (vinfo) == GST_VIDEO_FORMAT_DMA_DRM) {
++    GST_ERROR_OBJECT (self, "can't copy a frame of a format without a video "
++        "format");
++    return NULL;
++  }
++
+   if (!ensure_internal_pool (self, vinfo, inbuf))
+     goto bail;
+ 
+diff --git a/sys/kms/gstkmsutils.c b/sys/kms/gstkmsutils.c
+index bb2145f..c2aada9 100644
+--- a/sys/kms/gstkmsutils.c
++++ b/sys/kms/gstkmsutils.c
+@@ -113,6 +113,20 @@ gst_drm_format_from_video (GstVideoFormat fmt)
+   return 0;
+ }
+ 
++/* DRM formats without a video format, which only exist with a modifier
++ * (AFBC) and are scanned out from one buffer as they are */
++gboolean
++gst_drm_format_is_opaque (guint32 drmfmt)
++{
++  switch (drmfmt) {
++    case DRM_FORMAT_YUV420_8BIT:
++    case DRM_FORMAT_YUV420_10BIT:
++      return TRUE;
++    default:
++      return FALSE;
++  }
++}
++
+ guint32
+ gst_drm_bpp_from_drm (guint32 drmfmt)
+ {
+diff --git a/sys/kms/gstkmsutils.h b/sys/kms/gstkmsutils.h
+index 6570070..b9ed247 100644
+--- a/sys/kms/gstkmsutils.h
++++ b/sys/kms/gstkmsutils.h
+@@ -32,6 +32,7 @@ G_BEGIN_DECLS
+ 
+ GstVideoFormat gst_video_format_from_drm (guint32 drmfmt);
+ guint32        gst_drm_format_from_video (GstVideoFormat fmt);
++gboolean       gst_drm_format_is_opaque (guint32 drmfmt);
+ guint32        gst_drm_bpp_from_drm (guint32 drmfmt);
+ guint32        gst_drm_height_from_drm (guint32 drmfmt, guint32 height);
+ GstCaps *      gst_kms_sink_caps_template_fill (void);
+-- 
+2.55.0
+

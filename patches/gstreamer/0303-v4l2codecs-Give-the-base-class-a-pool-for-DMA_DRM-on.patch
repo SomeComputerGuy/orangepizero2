@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 26 Nov 2026 08:20:31 +0000
+Subject: [PATCH 303/304] v4l2codecs: Give the base class a pool for
+ DMA_DRM-only output
+
+GstVideoBufferPool refuses DMA_DRM caps of a format without a video
+format, so the default decide_allocation fails for them and the
+decoder can't negotiate. The VP9 and H.265 decoders hand downstream
+their own buffers in that case, so give the base class a plain pool
+it can activate instead.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/v4l2codecs/gstv4l2codech265dec.c |  5 +++++
+ sys/v4l2codecs/gstv4l2codecvp9dec.c  |  5 +++++
+ sys/v4l2codecs/gstv4l2decoder.c      | 31 ++++++++++++++++++++++++++++
+ sys/v4l2codecs/gstv4l2decoder.h      |  3 +++
+ 4 files changed, 44 insertions(+)
+
+diff --git a/sys/v4l2codecs/gstv4l2codech265dec.c b/sys/v4l2codecs/gstv4l2codech265dec.c
+index 04f6653..eeda5a2 100644
+--- a/sys/v4l2codecs/gstv4l2codech265dec.c
++++ b/sys/v4l2codecs/gstv4l2codech265dec.c
+@@ -598,6 +598,11 @@ gst_v4l2_codec_h265_dec_decide_allocation (GstVideoDecoder * decoder,
+       gst_v4l2_codec_pool_new (self->src_allocator, &self->vinfo_drm);
+ 
+ no_internal_changes:
++  if (GST_VIDEO_INFO_FORMAT (&self->vinfo_drm.vinfo) ==
++      GST_VIDEO_FORMAT_DMA_DRM)
++    return gst_v4l2_decoder_decide_dma_drm_only_allocation (query,
++        &self->vinfo_drm);
++
+   /* Our buffer pool is internal, we will let the base class create a video
+    * pool, and use it if we are running out of buffers or if downstream does
+    * not support GstVideoMeta */
+diff --git a/sys/v4l2codecs/gstv4l2codecvp9dec.c b/sys/v4l2codecs/gstv4l2codecvp9dec.c
+index 311233f..255f23b 100644
+--- a/sys/v4l2codecs/gstv4l2codecvp9dec.c
++++ b/sys/v4l2codecs/gstv4l2codecvp9dec.c
+@@ -723,6 +723,11 @@ gst_v4l2_codec_vp9_dec_decide_allocation (GstVideoDecoder * decoder,
+       gst_v4l2_codec_pool_new (self->src_allocator, &self->vinfo_drm);
+ 
+ done:
++  if (GST_VIDEO_INFO_FORMAT (&self->vinfo_drm.vinfo) ==
++      GST_VIDEO_FORMAT_DMA_DRM)
++    return gst_v4l2_decoder_decide_dma_drm_only_allocation (query,
++        &self->vinfo_drm);
++
+   /* Our buffer pool is internal, we will let the base class create a video
+    * pool, and use it if we are running out of buffers or if downstream does
+    * not support GstVideoMeta */
+diff --git a/sys/v4l2codecs/gstv4l2decoder.c b/sys/v4l2codecs/gstv4l2decoder.c
+index eabeff6..192da7a 100644
+--- a/sys/v4l2codecs/gstv4l2decoder.c
++++ b/sys/v4l2codecs/gstv4l2decoder.c
+@@ -901,6 +901,37 @@ gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+   return ret;
+ }
+ 
++/* For output caps of a DMA_DRM format without a video format, which a
++ * GstVideoBufferPool can't hold: downstream gets the decoder's own
++ * buffers, so the base class only needs a pool it can activate. */
++gboolean
++gst_v4l2_decoder_decide_dma_drm_only_allocation (GstQuery * query,
++    const GstVideoInfoDmaDrm * vinfo_drm)
++{
++  GstCaps *caps = NULL;
++  GstBufferPool *pool;
++  GstStructure *config;
++  gsize size = GST_VIDEO_INFO_SIZE (&vinfo_drm->vinfo);
++
++  gst_query_parse_allocation (query, &caps, NULL);
++
++  pool = gst_buffer_pool_new ();
++  config = gst_buffer_pool_get_config (pool);
++  gst_buffer_pool_config_set_params (config, caps, size, 0, 0);
++  if (!gst_buffer_pool_set_config (pool, config)) {
++    gst_object_unref (pool);
++    return FALSE;
++  }
++
++  if (gst_query_get_n_allocation_pools (query) > 0)
++    gst_query_set_nth_allocation_pool (query, 0, pool, size, 0, 0);
++  else
++    gst_query_add_allocation_pool (query, pool, size, 0, 0);
++  gst_object_unref (pool);
++
++  return TRUE;
++}
++
+ /* Rows above the picture in the CAPTURE buffers of the selected format, which
+  * the element crops away (only when it called
+  * gst_v4l2_decoder_set_crops_picture_top()). The height of the selected
+diff --git a/sys/v4l2codecs/gstv4l2decoder.h b/sys/v4l2codecs/gstv4l2decoder.h
+index 1c7b150..f0abb2a 100644
+--- a/sys/v4l2codecs/gstv4l2decoder.h
++++ b/sys/v4l2codecs/gstv4l2decoder.h
+@@ -108,6 +108,9 @@ gboolean          gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self,
+ 
+ guint             gst_v4l2_decoder_get_picture_top (GstV4l2Decoder * self);
+ 
++gboolean          gst_v4l2_decoder_decide_dma_drm_only_allocation (GstQuery * query,
++                                                                   const GstVideoInfoDmaDrm * vinfo_drm);
++
+ void              gst_v4l2_decoder_set_crops_picture_top (GstV4l2Decoder * self,
+                                                           gboolean crops_picture_top);
+ 
+-- 
+2.55.0
+

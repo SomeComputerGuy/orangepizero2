@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 26 Nov 2026 08:08:24 +0000
+Subject: [PATCH 302/304] v4l2codecs: Skip output formats with rows above the
+ picture
+
+Cedrus writes its H.265 and AVS2 AFBC output a few lines down the
+buffer and reports where through the CAPTURE compose rectangle. Read
+it when selecting the output format: a format with an offset is
+skipped (the next preferred one is tried) unless the element crops it
+away. The H.265 decoder does, with a crop meta on its output buffers.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/v4l2codecs/gstv4l2codech265dec.c | 19 ++++++
+ sys/v4l2codecs/gstv4l2decoder.c      | 95 +++++++++++++++++++++++++---
+ sys/v4l2codecs/gstv4l2decoder.h      |  5 ++
+ 3 files changed, 111 insertions(+), 8 deletions(-)
+
+diff --git a/sys/v4l2codecs/gstv4l2codech265dec.c b/sys/v4l2codecs/gstv4l2codech265dec.c
+index 595f67e..04f6653 100644
+--- a/sys/v4l2codecs/gstv4l2codech265dec.c
++++ b/sys/v4l2codecs/gstv4l2codech265dec.c
+@@ -274,6 +274,7 @@ gst_v4l2_codec_h265_dec_open (GstVideoDecoder * decoder)
+         ("gst_v4l2_decoder_open() failed: %s", g_strerror (errno)));
+     return FALSE;
+   }
++  gst_v4l2_decoder_set_crops_picture_top (self->decoder, TRUE);
+ 
+   if (!gst_v4l2_decoder_get_controls (self->decoder, control,
+           G_N_ELEMENTS (control))) {
+@@ -536,6 +537,14 @@ gst_v4l2_codec_h265_dec_decide_allocation (GstVideoDecoder * decoder,
+           "Frame cropping is not supported when DMABuf caps is negotiated.");
+       return FALSE;
+     }
++
++    if (gst_v4l2_decoder_get_picture_top (self->decoder) &&
++        !gst_query_find_allocation_meta (query, GST_VIDEO_CROP_META_API_TYPE,
++            NULL)) {
++      GST_ERROR_OBJECT (self, "The picture needs cropping, but downstream "
++          "does not support GstVideoCropMeta");
++      return FALSE;
++    }
+   }
+ 
+   /* Check if we can zero-copy buffers */
+@@ -1438,6 +1447,16 @@ gst_v4l2_codec_h265_dec_ensure_output_buffer (GstV4l2CodecH265Dec * self,
+     return FALSE;
+   }
+ 
++  /* The rows above the picture (cedrus AFBC) */
++  if (gst_v4l2_decoder_get_picture_top (self->decoder)) {
++    GstVideoCropMeta *crop = gst_buffer_add_video_crop_meta (buffer);
++
++    crop->x = 0;
++    crop->y = gst_v4l2_decoder_get_picture_top (self->decoder);
++    crop->width = self->display_width;
++    crop->height = self->display_height;
++  }
++
+   frame->output_buffer = buffer;
+   return TRUE;
+ }
+diff --git a/sys/v4l2codecs/gstv4l2decoder.c b/sys/v4l2codecs/gstv4l2decoder.c
+index 46daa4f..eabeff6 100644
+--- a/sys/v4l2codecs/gstv4l2decoder.c
++++ b/sys/v4l2codecs/gstv4l2decoder.c
+@@ -100,6 +100,10 @@ struct _GstV4l2Decoder
+   gboolean supports_holding_capture;
+   gboolean supports_remove_buffers;
+ 
++  /* rows above the picture in the selected CAPTURE format */
++  guint picture_top;
++  gboolean crops_picture_top;
++
+   /* special state for doc generator */
+   gboolean doc_mode;
+ };
+@@ -749,9 +753,28 @@ gst_v4l2_decoder_remove_buffers (GstV4l2Decoder * self,
+   return TRUE;
+ }
+ 
+-gboolean
+-gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+-    GstVideoInfoDmaDrm * vinfo_drm)
++/* Where the picture starts in a CAPTURE buffer of the current format. Some
++ * compressed formats (cedrus H.265 and AVS2 AFBC) have rows above it. */
++static void
++gst_v4l2_decoder_get_picture_offset (GstV4l2Decoder * self, guint * x,
++    guint * y)
++{
++  struct v4l2_selection sel = {
++    .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++    .target = V4L2_SEL_TGT_COMPOSE,
++  };
++
++  *x = *y = 0;
++  if (ioctl (self->video_fd, VIDIOC_G_SELECTION, &sel) == 0 &&
++      sel.r.left >= 0 && sel.r.top >= 0) {
++    *x = sel.r.left;
++    *y = sel.r.top;
++  }
++}
++
++static gboolean
++gst_v4l2_decoder_try_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
++    GstVideoInfoDmaDrm * vinfo_drm, gboolean * skip)
+ {
+   gint ret;
+   struct v4l2_format fmt = {
+@@ -760,9 +783,9 @@ gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+   GstVideoFormat format;
+   guint32 pix_fmt;
+   GstVideoInfoDmaDrm tmp_vinfo_drm;
++  guint x, y;
+ 
+-  if (gst_caps_is_empty (caps))
+-    return FALSE;
++  *skip = FALSE;
+ 
+   ret = ioctl (self->video_fd, VIDIOC_G_FMT, &fmt);
+   if (ret < 0) {
+@@ -770,9 +793,7 @@ gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+     return FALSE;
+   }
+ 
+-  GST_DEBUG_OBJECT (self, "Original caps: %" GST_PTR_FORMAT, caps);
+-  caps = gst_v4l2_format_sort_caps (caps);
+-  caps = gst_caps_fixate (caps);
++  caps = gst_caps_fixate (gst_caps_ref (caps));
+   GST_DEBUG_OBJECT (self, "Fixated caps: %" GST_PTR_FORMAT, caps);
+ 
+   gst_video_info_dma_drm_init (&tmp_vinfo_drm);
+@@ -830,6 +851,22 @@ gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+     vinfo_drm->drm_modifier = DRM_FORMAT_MOD_INVALID;
+   }
+ 
++  /* A picture that does not start at the top-left corner of the buffer
++   * needs the element to crop it (gst_v4l2_decoder_get_picture_top()) */
++  gst_v4l2_decoder_get_picture_offset (self, &x, &y);
++  self->picture_top = 0;
++  if (x != 0 || (y != 0 && !self->crops_picture_top)) {
++    GST_INFO_OBJECT (self, "V4L2 pixelformat %" GST_FOURCC_FORMAT
++        " puts the picture at %u,%u in the buffer, not using it",
++        GST_FOURCC_ARGS (fmt.fmt.pix_mp.pixelformat), x, y);
++    *skip = TRUE;
++    return FALSE;
++  }
++  if (y != 0) {
++    self->picture_top = y;
++    vinfo_drm->vinfo.height += y;
++  }
++
+   GST_INFO_OBJECT (self,
+       "Selected format %s DRM %" GST_FOURCC_FORMAT ":0x%016" G_GINT64_MODIFIER
+       "x %ix%i", gst_video_format_to_string (format),
+@@ -839,6 +876,48 @@ gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+   return TRUE;
+ }
+ 
++gboolean
++gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
++    GstVideoInfoDmaDrm * vinfo_drm)
++{
++  gboolean ret = FALSE, skip = TRUE;
++
++  if (gst_caps_is_empty (caps))
++    return FALSE;
++
++  GST_DEBUG_OBJECT (self, "Original caps: %" GST_PTR_FORMAT, caps);
++  caps = gst_v4l2_format_sort_caps (caps);
++
++  /* In order of preference, skipping the formats that place the picture
++   * where the element can't show it from */
++  while (skip && !gst_caps_is_empty (caps)) {
++    ret = gst_v4l2_decoder_try_select_src_format (self, caps, vinfo_drm,
++        &skip);
++    if (skip)
++      gst_caps_remove_structure (caps, 0);
++  }
++  gst_caps_unref (caps);
++
++  return ret;
++}
++
++/* Rows above the picture in the CAPTURE buffers of the selected format, which
++ * the element crops away (only when it called
++ * gst_v4l2_decoder_set_crops_picture_top()). The height of the selected
++ * video info includes them. */
++guint
++gst_v4l2_decoder_get_picture_top (GstV4l2Decoder * self)
++{
++  return self->picture_top;
++}
++
++void
++gst_v4l2_decoder_set_crops_picture_top (GstV4l2Decoder * self,
++    gboolean crops_picture_top)
++{
++  self->crops_picture_top = crops_picture_top;
++}
++
+ /* The layout of a frame of the given size in the CAPTURE buffers of the
+  * current format, as the driver reports it through VIDIOC_TRY_FMT. Stateless
+  * decoders derive the CAPTURE size from the coded (OUTPUT) size, so for the
+diff --git a/sys/v4l2codecs/gstv4l2decoder.h b/sys/v4l2codecs/gstv4l2decoder.h
+index 6f6d758..1c7b150 100644
+--- a/sys/v4l2codecs/gstv4l2decoder.h
++++ b/sys/v4l2codecs/gstv4l2decoder.h
+@@ -106,6 +106,11 @@ gboolean          gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self,
+                                                       GstCaps * caps,
+                                                       GstVideoInfoDmaDrm * vinfo_drm);
+ 
++guint             gst_v4l2_decoder_get_picture_top (GstV4l2Decoder * self);
++
++void              gst_v4l2_decoder_set_crops_picture_top (GstV4l2Decoder * self,
++                                                          gboolean crops_picture_top);
++
+ GstVideoCodecState * gst_v4l2_decoder_set_output_state (GstVideoDecoder * decoder,
+                                                         GstVideoInfoDmaDrm * drm_info,
+                                                         guint width,
+-- 
+2.55.0
+

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 26 Nov 2026 08:08:24 +0000
+Subject: [PATCH 304/304] v4l2codecs: Add the cedrus AFBC output formats
+
+Map V4L2_PIX_FMT_YUV420_10_AFBC_16X16_SPLIT and
+V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT to DRM_FORMAT_YUV420_10BIT and
+DRM_FORMAT_YUV420_8BIT with the AFBC 16x16 split sparse modifier, as
+DMA_DRM-only formats. The 10-bit one comes before P010, so a peer that
+scans out AFBC gets the compressed buffers instead of P010; the 8-bit
+one comes last, after the linear formats.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/v4l2codecs/gstv4l2format.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/sys/v4l2codecs/gstv4l2format.c b/sys/v4l2codecs/gstv4l2format.c
+index 717c791..6bd1b60 100644
+--- a/sys/v4l2codecs/gstv4l2format.c
++++ b/sys/v4l2codecs/gstv4l2format.c
+@@ -30,6 +30,19 @@ GST_DEBUG_CATEGORY_EXTERN (gstv4l2codecs_debug);
+ #define V4L2_PIX_FMT_NC12 v4l2_fourcc('N', 'C', '1', '2')       /* Y/CbCr 4:2:0 (128b cols) */
+ #endif
+ 
++/* Cedrus AFBC output, from the Orange Pi Zero2 kernel's
++ * "media: Add NV12 and P010 AFBC compressed formats" */
++#ifndef V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT
++#define V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT v4l2_fourcc('A', 'S', '1', '2')
++#endif
++#ifndef V4L2_PIX_FMT_YUV420_10_AFBC_16X16_SPLIT
++#define V4L2_PIX_FMT_YUV420_10_AFBC_16X16_SPLIT v4l2_fourcc('A', 'S', '0', '1')
++#endif
++
++#define AFBC_16X16_SPLIT_SPARSE \
++  DRM_FORMAT_MOD_ARM_AFBC (AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | \
++      AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_SPLIT)
++
+ typedef struct
+ {
+   guint32 v4l2_pix_fmt;
+@@ -48,6 +61,7 @@ static const GstV4l2FormatDesc gst_v4l2_descriptions[] = {
+   {V4L2_PIX_FMT_MT2110T,          GST_VIDEO_FORMAT_MT2110T,         DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_NV15_4L4,         GST_VIDEO_FORMAT_NV12_10LE40_4L4, DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_NV15,             GST_VIDEO_FORMAT_NV12_10LE40,     DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
++  {V4L2_PIX_FMT_YUV420_10_AFBC_16X16_SPLIT, GST_VIDEO_FORMAT_UNKNOWN, DRM_FORMAT_YUV420_10BIT, AFBC_16X16_SPLIT_SPARSE, 1},
+   {V4L2_PIX_FMT_P010,             GST_VIDEO_FORMAT_P010_10LE,       DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_YUYV,             GST_VIDEO_FORMAT_YUY2,            DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_MM21,             GST_VIDEO_FORMAT_NV12_16L32S,     DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+@@ -56,6 +70,7 @@ static const GstV4l2FormatDesc gst_v4l2_descriptions[] = {
+   {V4L2_PIX_FMT_NC12,             GST_VIDEO_FORMAT_UNKNOWN,         DRM_FORMAT_NV12,    DRM_FORMAT_MOD_BROADCOM_SAND128, 2},
+   {V4L2_PIX_FMT_NV12,             GST_VIDEO_FORMAT_NV12,            DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_YUV420M,          GST_VIDEO_FORMAT_I420,            DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
++  {V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT, GST_VIDEO_FORMAT_UNKNOWN, DRM_FORMAT_YUV420_8BIT, AFBC_16X16_SPLIT_SPARSE, 1},
+ };
+ /* *INDENT-ON* */
+ #define GST_V4L2_FORMAT_DESC_COUNT (G_N_ELEMENTS (gst_v4l2_descriptions))
+-- 
+2.55.0
+

@@ -8,7 +8,8 @@
 #   gst-plugins-bad1.0  v4l2codecs/kmssink fixes 00xx (patches/gstreamer) and ours 01xx:
 #                       v4l2sljpegdec (cedrus JPEG) and jpegparse sampling-factors caps; 02xx: MPEG-1 D-pictures,
 #                       AVS1/AVS+, AVS2, MPEG-4 Part 2, H.263 and Sorenson Spark decoders, their video packet
-#                       and GOB positions for cedrus; stateless encoders on single-planar drivers (every variant)
+#                       and GOB positions for cedrus; stateless encoders on single-planar drivers; 03xx: cedrus
+#                       AFBC output straight to kmssink (every variant)
 #   gst-plugins-good1.0 shared 00xx: v4l2transform input colorimetry, souphttpsrc HEAD probe race, no colorimetry
 #                       probe for compressed OUTPUT formats, v4l2videoenc/v4l2bufferpool error buffers; ours 01xx:
 #                       stateful v4l2jpegdec on cedrus: 1:4:0:0 colorimetry, system memory for an ANY peer,
@@ -124,7 +125,7 @@ declare -A VERSION=(
   [plymouth]=24.004.60+git20250831.4a3c171d-0ubuntu10
   [systemd]=261.3-0ubuntu3
 )
-declare -A REV=([ffmpeg]=15 [mpv]=1 [gst-plugins-bad1.0]=6 [gst-plugins-good1.0]=7 [mesa]=2 [plymouth]=1 [systemd]=1)
+declare -A REV=([ffmpeg]=15 [mpv]=1 [gst-plugins-bad1.0]=7 [gst-plugins-good1.0]=7 [mesa]=2 [plymouth]=1 [systemd]=1)
 # Sources built from a newer upstream release than the archive has: the archive source package whose debian/
 # directory is used (patches/<dir>/debian/*.patch adapt it), and the upstream tarballs unpacked in place of its
 # source ("file sha256 directory url" per tarball; directory relative to the source tree)

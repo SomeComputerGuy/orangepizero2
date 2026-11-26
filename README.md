@@ -107,7 +107,8 @@ interface it uses is itself still under review.
 - GPU frequency scaling (306 to 600 MHz) with thermal throttling, and a supply voltage floor that prevents
   corrupted 4K video decoding while the GPU idles.
 
-Upstream status: the kernel GPU fixes are sent (dri-devel, v3), the device tree changes are sent (v3). The Mesa
+Upstream status: the kernel GPU fixes are sent (dri-devel, v4), and a fix for the GPU's memory management unit
+interrupts is reviewed. The device tree changes are sent (v3). The Mesa
 fixes are not sent upstream; they are in [our Mesa fork](https://github.com/SomeComputerGuy/mesa).
 
 ### Display engine
@@ -132,23 +133,25 @@ Upstream status: not sent; most of it waits for the H616 display support itself 
 - Thermal sensor alarm and shutdown interrupts.
 
 Upstream status: the TF-A changes are in review (Gerrit 56325 and 56326, with the hotplug fix). Armbian merged
-the idle and suspend support (#11317) with the earlier code; a follow-up with the fix is prepared. The thermal
+the idle and suspend support (#11317) and the follow-up with the hotplug fix. The thermal
 interrupts are not sent yet.
 
 ### Networking
 
 - Gigabit Ethernet receive fix for this board (some boots had no working receive path).
 - Jumbo frames up to MTU 4070, and a fix for the receive threshold setting of the Ethernet controller.
+- Pause frames from the link partner are no longer passed up and counted as dropped packets.
 - A fix for the Ethernet PHY's 25 MHz clock.
 - WiFi and Bluetooth (UWE5622): no mainline driver exists; the build uses the out-of-tree vendor driver with our
   fixes: 5 GHz access point mode, regulatory domain handling for all countries, and Bluetooth start-up without the
-  closed vendor helper program. A memory error check (KASAN) found an out-of-bounds read on every WiFi command;
-  fixed on a test kernel (7 reports before, none after). A second bug (memory used after free when a WiFi
-  command times out) is not fixed yet.
+  closed vendor helper program. A memory error check (KASAN) found an out-of-bounds read on every WiFi command and
+  a use after free when a command times out; both are fixed in the driver repository, as is recovery when the WiFi
+  firmware restarts (these three come with the next image).
 
-Upstream status: Ethernet device tree fix sent (v3), jumbo frames sent (net-next, v2; a reworked v3 is queued),
-clock fix sent and acked, waiting to be applied. The WiFi and Bluetooth fixes are in an open pull request against
-the vendor driver repository (armbian/uwe5622#31).
+Upstream status: the clock fix and an stmmac receive fix are applied. Ethernet device tree fix sent (v3), jumbo
+frames sent (net-next, v2; v3 waits for the MTU limit fix), the MTU limit fix sent (net, v2; v3 being reworked
+after review), the pause frame fix sent (net). The WiFi and Bluetooth fixes are merged in the vendor driver
+repository (armbian/uwe5622).
 
 ### Boot and firmware
 
@@ -170,8 +173,8 @@ unmerged crypto engine clock patch and U-Boot does not take AI-written code.
 - The 56-bit high-speed timer and the two A/V sync counters.
 - UART FIFO configuration for the H616 (James Hilliard's series, tested here).
 
-Upstream status: AES-XTS sent (v2), SPI dual read sent (the patch as sent passed on the board). The rest is not
-sent yet. The UART series is posted by its author.
+Upstream status: AES-XTS, SPI dual read and the Zero2 SPI flash dual read device tree change are applied. The
+rest is not sent yet. The UART series is posted by its author.
 
 ## Work in progress and pending
 
@@ -250,8 +253,9 @@ Kernel and system
 - PWM capture, I2C DMA transfers, SPI and I2C target (slave) modes: in the build, not yet tested with a real
   signal or a second device.
 - Out-of-memory handling on 1 GB: a process that runs out of memory can stall the board until the hardware watchdog
-  resets it. Seen again on 2026-11-20 under heavy combined load (the board reset with nothing logged). Fix not
-  started.
+  resets it. One cause found on 2026-11-23: 10-bit 4K video decoding kept 590 MB of buffers. Playback to the
+  screen now uses the decoder's compressed frames (240 MB, see Testing). Programs that need uncompressed 10-bit
+  frames still use the large buffers, and the general fix is not started.
 - Megastress test: every engine of the chip loaded at the same time (several video decodes and the encoder, GPU,
   display, CPUs, memory, Ethernet, WiFi, USB camera, SD card, SPI flash, audio, crypto), each load checking its
   own output. Being written; the first combined-load runs ran out of memory, so the loads get a memory budget.
@@ -300,7 +304,10 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   1080p H.264 and VP9 play at full rate, 4K HEVC is far too slow (being fixed) and 1080p60 MJPEG drops a few frames.
   10-bit 4K VP9 now goes to the screen as the decoder's compressed (AFBC) frames: 4K60 at full rate with no
   dropped frames and the picture right, using 240 MB instead of 590 MB (tested with a development build of the
-  GStreamer patches; the packages are not rebuilt yet). 10-bit 4K HEVC shows the right picture but is still slow.
+  GStreamer patches; the packages are being rebuilt). 10-bit 4K HEVC shows the right picture but is still slow.
+- Full video test on the TV (112 cases: GStreamer and three mpv output modes, 1080p and 4K, judged by the camera),
+  run 2026-11-23 before the compressed-frame change: 36 pass. Open: GStreamer 4K playback at 30 fps and above is
+  far too slow, mpv's GPU output drops frames at 1080p60, and one 10-bit 4K HEVC case in mpv reset the board.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.
@@ -309,7 +316,9 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
 - Watchdog resets with the fixed TF-A on the SD card: 18 of 18 clean resets (the old firmware panicked in 13 of
   13); the SD card now carries the fixed bootloader.
 - DRAM training after a hot reboot: the write-leveling failures come from the watchdog (warm) reset, not from
-  the heat (26 of 52 hot watchdog resets needed the retry, 0 of 17 power cuts); root cause being worked on.
+  the heat (26 of 52 hot watchdog resets needed the retry, 0 of 17 power cuts). Cause: the power controller keeps
+  the DRAM supply on through a warm reset. A U-Boot change that switches it off for 200 ms first: 0 failures in 24
+  hot watchdog resets on a test build.
 - CPU hotplug with the deep idle state: 5000 of 5000 cycles with the fixed TF-A (the old code reset the board in 3
   of 3 runs), 12 of 12 clean first core start-ups, 50 of 50 suspend cycles.
 
@@ -320,27 +329,28 @@ end-to-end printing.
 
 ## Upstream status
 
-As of 2026-11-21.
+As of 2026-11-26.
 
-- Linux kernel, applied: the H616 EMAC 25 MHz and S/PDIF clock fixes (sunxi clk-for-7.5).
-- Linux kernel, sent and waiting: Zero2 device tree fixes and GPU frequency scaling (v3), SPI dual read (v2), Ethernet jumbo frames (v2), an Ethernet driver error-path fix, an stmmac receive fix
-  (reviewed), panfrost long-running jobs (v3), crypto AES-XTS (v2), a P-521 elliptic curve fix, an H616 PLL gate
-  fix, I2C EEPROM-target autoload, cedrus VP8 fix, nine generic cedrus fixes, a vt screen buffer allocation fix,
-  Zero2 SPI NOR dual read (v3), MPEG-1 decoding for cedrus (v2, with a v4l-utils companion), a panfrost MMU
-  interrupt mask fix, a dwmac-sun8i maximum MTU fix (a reviewer question is being answered). On hold at a maintainer's request until the H616 display
-  driver is merged: an IOMMU fault-report fix.
+- Linux kernel, applied: the H616 EMAC 25 MHz and S/PDIF clock fixes, the H616 PLL gate fix, crypto AES-XTS,
+  SPI dual read, the Zero2 SPI NOR dual read device tree change, and an stmmac receive fix.
+- Linux kernel, sent and waiting: Zero2 device tree fixes and GPU frequency scaling (v3), Ethernet jumbo frames
+  (v2), the dwmac-sun8i MTU limit (v2; v3 being reworked after review), the dwmac-sun8i pause frame fix, an
+  Ethernet driver error-path fix (v4; v5 being reworked after review), panfrost long-running jobs (v4), a panfrost
+  MMU interrupt mask fix (reviewed), a P-521 elliptic curve fix (tested by a reviewer; v2 being prepared), I2C
+  EEPROM-target autoload, cedrus VP8 fix, nine generic cedrus fixes, a vt screen buffer allocation fix, MPEG-1
+  decoding for cedrus (v2, with a v4l-utils companion; v3 being reworked after review). On hold at a maintainer's
+  request until the H616 display driver is merged: an IOMMU fault-report fix.
 - TF-A: H616 CPU idle and suspend, Gerrit changes 56325 and 56326, in review; watchdog restart on reset,
   Gerrit 56720, sent.
-- U-Boot: power controller access over RSB in the SPL, memory training retry, MBUS priority for the MAHB port;
-  waiting for review.
+- U-Boot: power controller access over RSB in the SPL and MBUS priority for the MAHB port, waiting for review; the
+  memory training retry is parked while the warm reset cause (see Testing) is fixed instead.
 - FFmpeg: MPEG-4 software decoder and encoder fixes in pull requests 25898, 25903 and 25978; hardware decoding
   fixes posted on pull request 20847.
-- Armbian: pull requests #11308, #11309, #11310, #11311, #11312, #11313, #11315, #11316, #11320, #11345, #11369,
-  #11376, #11377, #11422, #11317, #11352 and #11378 are merged, and the WiFi/Bluetooth fixes of #11318 and #11319 went in through
-  armbian/uwe5622#31; #11314, #11321, #11390 (approved) and #11434 (U-Boot environment in the SPI flash) are
-  open.
-- Driver repositories: xradio#33, rtl8189ES_linux#11 and #12, and armbian/uwe5622#37 and #38 (WiFi firmware
-  restart recovery) are open; armbian/uwe5622#35 and #36 are merged.
+- Armbian: pull requests #11308, #11309, #11310, #11311, #11312, #11313, #11315, #11316, #11317, #11320, #11345,
+  #11352, #11369, #11376, #11377, #11378, #11390, #11422 and #11434 are merged, as is the H616 CPU hotplug fix
+  follow-up; the WiFi/Bluetooth fixes of #11318 and #11319 went in through armbian/uwe5622#31. #11314 and #11321
+  are open.
+- Driver repositories: rtl8189ES_linux#11 and #12 and armbian/uwe5622#35 to #38 are merged; xradio#33 is open.
 - Mesa and GStreamer: nothing sent.
 
 ## Repository contents

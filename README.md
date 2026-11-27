@@ -303,11 +303,15 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
 - Video playback through GStreamer on the TV: with two kmssink fixes the picture is right in all 7 cases;
   1080p H.264 and VP9 play at full rate, 4K HEVC is far too slow (being fixed) and 1080p60 MJPEG drops a few frames.
   10-bit 4K VP9 now goes to the screen as the decoder's compressed (AFBC) frames: 4K60 at full rate with no
-  dropped frames and the picture right, using 240 MB instead of 590 MB (tested with a development build of the
-  GStreamer patches; the packages are being rebuilt). 10-bit 4K HEVC shows the right picture but is still slow.
+  dropped frames and the picture right, using 240 MB instead of 590 MB when played on its own. In the full test
+  below, run right after mpv played the same clip, it timed out in the decoder (being checked). 10-bit 4K HEVC
+  shows the right picture but is still slow.
 - Full video test on the TV (112 cases: GStreamer and three mpv output modes, 1080p and 4K, judged by the camera),
-  run 2026-11-23 before the compressed-frame change: 36 pass. Open: GStreamer 4K playback at 30 fps and above is
-  far too slow, mpv's GPU output drops frames at 1080p60, and one 10-bit 4K HEVC case in mpv reset the board.
+  run 2026-11-26 with the packaged compressed-frame change: 24 of 103 judged cases pass, mostly failing on dropped
+  frames. Open: 4K playback at 30 fps and above drops frames or is too slow in every player, mpv's overlay output
+  shows a broken picture for 4K60 VP9, the 400 Mbit/s 10-bit 4K HEVC clip in mpv reset the board, and one H.264
+  case in mpv hung the video engine driver in the kernel (being fixed). The camera records only one second of each
+  case; recording the whole playback is being added.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.

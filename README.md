@@ -86,7 +86,7 @@ video engine takes too long per 4K picture (being worked on).
 - The DI300 deinterlacer (board-tested 2026-11-03; later fixes not tested on the board).
 - FFmpeg and mpv (desktop variant) and GStreamer (every variant) built to use these decoders, with software
   fallback for streams the hardware cannot decode. On the current image mpv drops about half the frames at 1080p60
-  with its default GPU output; the fix (mpv's fast profile) is not in the image yet. VC-1, AVS and AVS2 playback on
+  with its default GPU output, and every 1080p60 clip still drops frames with its fast profile (being fixed). VC-1, AVS and AVS2 playback on
   a screen is not tested.
 
 Upstream status: the new decoder interfaces (AVS, AVS2, MPEG-1, MPEG-4, VC-1) and our fixes are not sent yet; they
@@ -318,7 +318,9 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   frames. Open: 4K playback at 30 fps and above drops frames or is too slow in every player, mpv's overlay output
   shows a broken picture for 4K60 VP9 and the 400 Mbit/s 10-bit 4K HEVC clip in mpv reset the board. The H.264
   case that hung the video engine driver is fixed, and the camera now records the whole playback.
-- 2026-11-28, mpv on the TV: 1080p plays with no dropped frames once mpv uses its fast profile (not in the image yet).
+- 2026-11-28, mpv on the TV: its fast profile cuts the 1080p60 drops from about half the frames to 1-19 per clip,
+  mostly at the start of playback; still failing, being fixed (not in the image yet). The 24-30 fps clips with
+  audio play with 0 drops.
   4K still fails in every row: the video engine needs about 40 ms per H.264 4K picture and 19-36 ms per H.265 4K
   picture, against 33 ms for 30 fps and 17 ms for 60 fps.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.

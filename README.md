@@ -69,10 +69,14 @@ H616 UART series. Our patches sit on top of theirs.
 
 ### Hardware video decoding
 
-Mainline gained basic H616 video engine support in the Linux 7.4 development cycle. This build adds:
+Mainline gained basic H616 video engine support in the Linux 7.4 development cycle. This build adds decoding of the
+formats below; the output matches the reference decoders. Real-time playback is not there yet above 1080p: 4K plays
+at full rate only for 10-bit VP9 in GStreamer. Every other 4K stream drops frames or plays too slowly, because the
+video engine takes too long per 4K picture (being worked on).
 
 - VP9 profile 0 and profile 2 (10-bit) up to 4K, including resolution changes inside a stream.
-- H.265 Main10 up to 4K60, and H.265 up to 6144x3456 at 30 fps. 6K 10-bit plays at half size on this 1 GB board.
+- H.265 Main and Main10 up to 4K, and H.265 up to 6144x3456 (decoded at about 30 fps without a display); 6K 10-bit
+  is shown at half size on this 1 GB board.
 - 10-bit output as P010 or compressed AFBC, for H.265, VP9 and AVS2.
 - AVS2 (8-bit and 10-bit, up to 4K) and AVS/AVS+, with new kernel interfaces for both.
 - MPEG-4 Part 2, H.263 and Sorenson Spark up to 4080x2304; VC-1/WMV9; MPEG-1.
@@ -309,9 +313,11 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
 - Full video test on the TV (112 cases: GStreamer and three mpv output modes, 1080p and 4K, judged by the camera),
   run 2026-11-26 with the packaged compressed-frame change: 24 of 103 judged cases pass, mostly failing on dropped
   frames. Open: 4K playback at 30 fps and above drops frames or is too slow in every player, mpv's overlay output
-  shows a broken picture for 4K60 VP9, the 400 Mbit/s 10-bit 4K HEVC clip in mpv reset the board, and one H.264
-  case in mpv hung the video engine driver in the kernel (being fixed). The camera records only one second of each
-  case; recording the whole playback is being added.
+  shows a broken picture for 4K60 VP9 and the 400 Mbit/s 10-bit 4K HEVC clip in mpv reset the board. The H.264
+  case that hung the video engine driver is fixed, and the camera now records the whole playback.
+- 2026-11-28, mpv on the TV: 1080p plays with no dropped frames once mpv uses its fast profile (not in the image yet).
+  4K still fails in every row: the video engine needs about 40 ms per H.264 4K picture and 19-36 ms per H.265 4K
+  picture, against 33 ms for 30 fps and 17 ms for 60 fps.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.

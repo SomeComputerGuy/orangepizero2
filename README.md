@@ -81,10 +81,13 @@ video engine takes too long per 4K picture (being worked on).
 - AVS2 (8-bit and 10-bit, up to 4K) and AVS/AVS+, with new kernel interfaces for both.
 - MPEG-4 Part 2, H.263 and Sorenson Spark up to 4080x2304; VC-1/WMV9; MPEG-1.
 - H.264 4:0:0 (monochrome) streams.
-- JPEG decoding in hardware.
-- The DI300 deinterlacer.
+- JPEG decoding in hardware (GStreamer only: mpv decodes MJPEG in software and drops most frames at 1080p60;
+  4K MJPEG plays at about 14 fps).
+- The DI300 deinterlacer (board-tested 2026-11-03; later fixes not tested on the board).
 - FFmpeg and mpv (desktop variant) and GStreamer (every variant) built to use these decoders, with software
-  fallback for streams the hardware cannot decode.
+  fallback for streams the hardware cannot decode. On the current image mpv drops about half the frames at 1080p60
+  with its default GPU output; the fix (mpv's fast profile) is not in the image yet. VC-1, AVS and AVS2 playback on
+  a screen is not tested.
 
 Upstream status: the new decoder interfaces (AVS, AVS2, MPEG-1, MPEG-4, VC-1) and our fixes are not sent yet; they
 depend on the unposted base work. One fix for the mainline VP8 decoder is sent (linux-media). The FFmpeg hardware
@@ -111,15 +114,15 @@ interface it uses is itself still under review.
 - GPU frequency scaling (306 to 600 MHz) with thermal throttling, and a supply voltage floor that prevents
   corrupted 4K video decoding while the GPU idles.
 
-Upstream status: the kernel GPU fixes are sent (dri-devel, v4), and a fix for the GPU's memory management unit
+Upstream status: the kernel GPU fixes are sent (dri-devel, v5), and a fix for the GPU's memory management unit
 interrupts is reviewed. The device tree changes are sent (v3). The Mesa
 fixes are not sent upstream; they are in [our Mesa fork](https://github.com/SomeComputerGuy/mesa).
 
 ### Display engine
 
 H616 HDMI output is not in mainline yet; the build gets it from patches the Armbian kernel already carries. On top
-of them this build adds the following, verified by capturing the composed picture on the board (no monitor has
-been attached yet):
+of them this build adds the following, verified by capturing the composed picture on the board and on a TV filmed
+by a camera:
 
 - A writeback connector that captures the display engine's output.
 - Tear-free updates: plane and mixer registers are latched at vblank.

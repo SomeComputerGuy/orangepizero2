@@ -53,5 +53,9 @@ d6b5dd27936be65c62990ea417a943c7226c374a9da49e848eee6d1af7f487d5  0328-avcodec-v
 aae82f28237d54c5b442c9da2eea8fa84c300a2ec9191215c73892b6668a8f98  0331-avcodec-h263-do-not-overwrite-a-stored-motion-vector.patch
 d0aa6f9945ffb0d439a48645f954f9050cd2d60dc3bb5526ae647df2109eedd7  0332-avcodec-mpegvideo_motion-clip-8x8-and-4MV-chroma-ref.patch
 455dd62010d21a4a38a6d1bb5c5a3ab204be13d14b69d1d90d254dc403420bc2  0339-avutil-hwcontext_v4l2request-download-NV15-and-NV20-.patch
+846734fc2ad9c1230fe0058e1815efce7a40d0bfca230db40a2a7cb601fd2c6e  0340-avutil-hwcontext_v4l2request-add-a-device-option-to-.patch
+cf2636cc2eb806a2da9d392294ae36235647bd974cc0888fd484f2919cef5086  0341-avcodec-h264-set-the-hwaccel-up-again-when-frame_mbs.patch
+81f3130dbae8831710e78ed5725b44a88bcb78a539fb56202c7ede11d31585d2  0342-avcodec-add-V4L2-Request-API-MJPEG-hwaccel.patch
+fd9902b87186fcab1fb3541372cd2a08afb21ce03f5f1820288826975b681985  0343-avcodec-mjpegdec-hold-a-frame-back-for-the-V4L2-Reque.patch
 bc4e47dc691c4aeb0a1da47504213ca2e0a53a0535211951e156332bf94232cb  debian/0001-debian-Enable-the-V4L2-Request-API-hwaccels-on-Linux.patch
-22a7f14bdd150174db0570ed9e2f722fde67ac7b0b62729f05032217398f9c83  README.md
+f949df727d0a5095834596f62b637fd72491eb187b219e4370e02fadeeb6c5a9  README.md

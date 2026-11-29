@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 02:26:03 +0000
+Subject: [PATCH] hwdec_drmprime_overlay: put AFBC frames from v4l2request on
+ the plane
+
+A stateless decoder may be able to write AFBC compressed frames (Cedrus
+on the Allwinner H6/H616), which cost it and the display engine much
+less memory bandwidth than linear NV12: on an H616, 4K H.264 and H.265
+decode into NV12 falls below real time while a 4K mode is scanned out.
+FFmpeg's v4l2request device uses such a format when it is created with
+afbc=1, but the frames can then only be shown by a plane that takes the
+modifier.
+
+Ask for AFBC when the drmprime video plane lists the 8 and 10-bit YUV
+4:2:0 formats with the AFBC layout of that hwcontext in IN_FORMATS. The
+other v4l2request interops keep their own device and get linear frames.
+
+A decoder can store the picture at an offset in its buffer (Cedrus:
+4 lines down for H.264 and H.265 AFBC), which arrives here as a source
+rectangle that does not start at 0. Create the framebuffer with the
+size of the image instead of the size of the source rectangle, so that
+the rectangle lies inside it.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/hwdec/hwdec_drmprime_overlay.c | 55 +++++++++++++++++++++++-
+ 1 file changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
+index 689e9b0..05a3252 100644
+--- a/video/out/hwdec/hwdec_drmprime_overlay.c
++++ b/video/out/hwdec/hwdec_drmprime_overlay.c
+@@ -23,6 +23,8 @@
+ #include <math.h>
+ #include <stdbool.h>
+ 
++#include <drm_fourcc.h>
++#include <libavutil/dict.h>
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_drm.h>
+ 
+@@ -187,7 +189,9 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+             int dstw = MP_ALIGN_UP(p->dst.x1 - p->dst.x0, 2);
+             int dsth = MP_ALIGN_UP(p->dst.y1 - p->dst.y0, 2);
+ 
+-            if (drm_prime_create_framebuffer(p->log, p->ctx->fd, desc, srcw, srch, &next_frame.fb, &p->handle_refs)) {
++            // The framebuffer is the whole image: src may start inside it.
++            if (drm_prime_create_framebuffer(p->log, p->ctx->fd, desc, hw_image->w, hw_image->h,
++                                             &next_frame.fb, &p->handle_refs)) {
+                 ret = -1;
+                 goto fail;
+             }
+@@ -336,9 +340,44 @@ err:
+ }
+ 
+ #if HAVE_V4L2REQUEST
++static bool plane_has_format(struct drm_object *plane, uint32_t format,
++                             uint64_t modifier)
++{
++    drmModePropertyBlobPtr blob = drm_object_get_property_blob(plane, "IN_FORMATS");
++    bool found = false;
++
++    if (!blob)
++        return false;
++
++    struct drm_format_modifier_blob *data = blob->data;
++    if (blob->length >= sizeof(*data) &&
++        data->formats_offset + (uint64_t)data->count_formats * sizeof(uint32_t) <= blob->length &&
++        data->modifiers_offset +
++        (uint64_t)data->count_modifiers * sizeof(struct drm_format_modifier) <= blob->length)
++    {
++        uint32_t *formats = (uint32_t *)((char *)data + data->formats_offset);
++        struct drm_format_modifier *mods =
++            (struct drm_format_modifier *)((char *)data + data->modifiers_offset);
++
++        for (uint32_t m = 0; m < data->count_modifiers && !found; m++) {
++            if (mods[m].modifier != modifier)
++                continue;
++            for (uint32_t n = 0; n < 64 && !found; n++) {
++                uint64_t index = (uint64_t)mods[m].offset + n;
++                found = (mods[m].formats & (1ULL << n)) &&
++                        index < data->count_formats && formats[index] == format;
++            }
++        }
++    }
++
++    drmModeFreePropertyBlob(blob);
++    return found;
++}
++
+ static int init_v4l2request(struct ra_hwdec *hw)
+ {
+     struct priv *p = hw->priv;
++    AVDictionary *opts = NULL;
+ 
+     int ret = pre_init(hw);
+     if (ret < 0)
+@@ -355,9 +394,21 @@ static int init_v4l2request(struct ra_hwdec *hw)
+      *
+      * FIXME: Create hwdevice based on type in AVCodecHWConfig
+      */
++    // The AFBC layout of the decoders' frames (FFmpeg hwcontext_v4l2request).
++    uint64_t afbc = DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
++                                            AFBC_FORMAT_MOD_SPARSE |
++                                            AFBC_FORMAT_MOD_SPLIT);
++    if (plane_has_format(p->ctx->drmprime_video_plane, DRM_FORMAT_YUV420_8BIT, afbc) &&
++        plane_has_format(p->ctx->drmprime_video_plane, DRM_FORMAT_YUV420_10BIT, afbc))
++    {
++        MP_VERBOSE(hw, "The video plane takes AFBC frames, asking the decoder for them.\n");
++        av_dict_set(&opts, "afbc", "1", 0);
++    }
++
+     ret = av_hwdevice_ctx_create(&p->hwctx.av_device_ref,
+                                  AV_HWDEVICE_TYPE_V4L2REQUEST,
+-                                 NULL, NULL, 0);
++                                 NULL, opts, 0);
++    av_dict_free(&opts);
+     if (ret < 0) {
+         MP_VERBOSE(hw, "Failed to create hwdevice_ctx: %s\n", av_err2str(ret));
+         goto err;
+-- 
+2.55.0
+

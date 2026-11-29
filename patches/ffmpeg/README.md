@@ -1,7 +1,7 @@
 # FFmpeg v4l2-request patches
 
 Base: Ubuntu `ffmpeg 7:8.1.2-2ubuntu2` (= FFmpeg tag n8.1.2). Applied in file-name order, appended to
-debian/patches/series (scripts/build-media-debs.sh). All 55 apply with fuzz 0 on the Ubuntu source.
+debian/patches/series (scripts/build-media-debs.sh). All 58 apply with fuzz 0 on the Ubuntu source.
 
 | range | source |
 |---|---|
@@ -33,6 +33,10 @@ debian/patches/series (scripts/build-media-debs.sh). All 55 apply with fuzz 0 on
 | 0331 | MPEG-4 Part 2 / H.263 software decoder: a video packet start no longer overwrites the left macroblock's stored block-3 vector, which B-VOP direct mode reads |
 | 0332 | MPEG-4 Part 2 software decoder: 8x8 and 4MV chroma references are clipped to the padded edge (1088 for 1080p), not the picture height |
 | 0339 | NV15/NV20 CAPTURE frames (Rockchip rkvdec 10-bit) download to P010/P210 or yuv420p10/yuv422p10; no-op on cedrus. Shared with the Orange Pi 5 build |
+| 0340 | device option `afbc=1` (`-init_hw_device v4l2request=dec,afbc=1`, or the options of av_hwdevice_ctx_create): use an AFBC CAPTURE format when the decoder lists one for the stream (cedrus: H.264 frame pictures, H.265, VP9), else the default. For consumers that put the DRM PRIME frame on a display plane with the AFBC modifier (mpv's v4l2request-overlay interop sets it); such frames cannot be downloaded |
+| 0341 | H.264: a change of frame_mbs_only_flag at the same picture size sets the hwaccel up again, like a bit depth change (cedrus refuses an interlaced SPS while AFBC buffers are allocated; the new session gets linear frames) |
+| 0342 | MJPEG hwaccel (`mjpeg_v4l2request`) for drivers that decode `V4L2_PIX_FMT_JPEG` with requests (cedrus): baseline 8-bit, three components, 4:2:0/4:2:2/4:4:4/4:1:1 with 1x1 chroma, one interleaved scan, Cb and Cr tables of the same content; the image is rewritten from the decoder state (default Huffman tables included). Everything else (greyscale, progressive, 4:4:0, chroma factors above 1x1 as FFmpeg's own 4:2:2/4:4:4 encoder writes them, separate scans, larger than the driver's maximum) is decoded in software from the start. An image the hwaccel accepted and cannot decode after all (AVERROR(ENOSYS): tables that change mid-stream, an image larger than the coded-data buffer) switches the rest of the stream to software. A CAPTURE buffer the driver returns with the error flag fails that frame |
+| 0343 | MJPEG decoder: each frame of the V4L2 Request API hwaccel is held back until the next image has been queued (AV_CODEC_CAP_DELAY; `-flags low_delay` turns it off), so the hardware decodes the next image while the application handles the frame: cedrus needs 29.5 ms for a 3840x2160 image, which left no room at 30 fps with one image at a time |
 | debian/0001 | packaging: --enable-v4l2-request --enable-libudev |
 
 uAPIs expected by the add-on hwaccels (local copies in libavcodec/v4l2-stateless-*.h, used only when the kernel

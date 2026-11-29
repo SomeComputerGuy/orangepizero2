@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 04:57:33 +0000
+Subject: [PATCH] avcodec/mjpegdec: hold a frame back for the V4L2 Request
+ API hwaccel
+
+The V4L2 Request API hwaccel queues an image in end_frame() and waits
+for it when the frame is returned, so the hardware was idle from the
+end of one image until the application had taken the frame and sent the
+next packet. With a decoder that needs most of a frame period for an
+image (Cedrus: 29.5 ms for a 3840x2160 image) that idle time decides
+whether a stream plays in real time.
+
+Hold each frame of this hwaccel back until the next image has been
+queued: the hardware decodes that image while the application handles
+the frame. The decoder gets AV_CODEC_CAP_DELAY
+for it and returns the held frame when it is drained. A stream that
+goes on in software after the hwaccel keeps the one frame delay, so the
+frames stay in order. The decoder now sets pkt_dts itself, so that a
+held frame keeps the one of its own packet. With skip_frame set to
+AVDISCARD_ALL the held frame is returned with the next packet, and a
+flush now also calls the flush callback of the hwaccel.
+
+A frame leaves the decoder with the next packet: an error of the
+hardware for an image is reported with the packet after it, and an
+input that delivers images at irregular times (a live source) shows
+each one when the next arrives. AV_CODEC_FLAG_LOW_DELAY turns the
+hold-back off.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ libavcodec/mjpegdec.c | 88 +++++++++++++++++++++++++++++++++++++++++--
+ libavcodec/mjpegdec.h |  3 ++
+ 2 files changed, 88 insertions(+), 3 deletions(-)
+
+diff --git a/libavcodec/mjpegdec.c b/libavcodec/mjpegdec.c
+index f343e10d95..a413b5e4e9 100644
+--- a/libavcodec/mjpegdec.c
++++ b/libavcodec/mjpegdec.c
+@@ -2923,11 +2923,83 @@ the_end_no_picture:
+     return buf_ptr - buf;
+ }
+ 
++/*
++ * A hwaccel that only queues the image in end_frame() and waits for it when
++ * the frame is returned (V4L2 Request API) decodes one image at a time
++ * unless a frame is held back until the next image has been queued: the
++ * hardware then decodes that one while the application gets this frame.
++ * Once a frame is held, the following ones are too, whatever decodes them,
++ * to keep the order. AV_CODEC_FLAG_LOW_DELAY turns it off.
++ */
++static int mjpeg_hold_frame(AVCodecContext *avctx)
++{
++    MJpegDecodeContext *s = avctx->priv_data;
++
++    if (s->held)
++        return 1;
++
++#if CONFIG_MJPEG_V4L2REQUEST_HWACCEL
++    return avctx->hwaccel == &ff_mjpeg_v4l2request_hwaccel.p &&
++           !(avctx->flags & AV_CODEC_FLAG_LOW_DELAY);
++#else
++    return 0;
++#endif
++}
++
+ int ff_mjpeg_decode_frame(AVCodecContext *avctx, AVFrame *frame, int *got_frame,
+                           AVPacket *avpkt)
+ {
+-    return ff_mjpeg_decode_frame_from_buf(avctx, frame, got_frame,
+-                                          avpkt, avpkt->data, avpkt->size);
++    MJpegDecodeContext *s = avctx->priv_data;
++    int ret;
++
++    // Draining
++    if (!avpkt->size) {
++        if (s->held) {
++            av_frame_move_ref(frame, s->held_frame);
++            s->held    = 0;
++            *got_frame = 1;
++        }
++        return 0;
++    }
++
++    ret = ff_mjpeg_decode_frame_from_buf(avctx, frame, got_frame,
++                                         avpkt, avpkt->data, avpkt->size);
++    if (ret < 0)
++        return ret;
++
++    if (!*got_frame) {
++        // No frame will follow the held one while all of them are skipped
++        if (s->held && avctx->skip_frame == AVDISCARD_ALL) {
++            av_frame_move_ref(frame, s->held_frame);
++            s->held    = 0;
++            *got_frame = 1;
++        }
++        return ret;
++    }
++
++    frame->pkt_dts = avpkt->dts;
++    if (!mjpeg_hold_frame(avctx))
++        return ret;
++
++    if (!s->held_frame) {
++        s->held_frame = av_frame_alloc();
++        s->held_swap  = av_frame_alloc();
++        if (!s->held_frame || !s->held_swap) {
++            av_frame_free(&s->held_frame);
++            av_frame_free(&s->held_swap);
++            return ret;
++        }
++    }
++
++    av_frame_move_ref(s->held_swap, frame);
++    if (s->held)
++        av_frame_move_ref(frame, s->held_frame);
++    else
++        *got_frame = 0;
++    FFSWAP(AVFrame *, s->held_frame, s->held_swap);
++    s->held = 1;
++
++    return ret;
+ }
+ 
+ 
+@@ -2946,6 +3018,8 @@ av_cold int ff_mjpeg_decode_end(AVCodecContext *avctx)
+     s->picture_ptr = NULL;
+ 
+     av_frame_free(&s->smv_frame);
++    av_frame_free(&s->held_frame);
++    av_frame_free(&s->held_swap);
+ 
+     av_freep(&s->buffer);
+     av_freep(&s->stereo3d);
+@@ -2977,6 +3051,13 @@ static av_cold void decode_flush(AVCodecContext *avctx)
+ 
+     s->smv_next_frame = 0;
+     av_frame_unref(s->smv_frame);
++
++    if (s->held_frame)
++        av_frame_unref(s->held_frame);
++    s->held = 0;
++
++    if (FF_HW_HAS_CB(avctx, flush))
++        FF_HW_SIMPLE_CALL(avctx, flush);
+ }
+ 
+ #if CONFIG_MJPEG_DECODER
+@@ -3005,12 +3086,13 @@ const FFCodec ff_mjpeg_decoder = {
+     .close          = ff_mjpeg_decode_end,
+     FF_CODEC_DECODE_CB(ff_mjpeg_decode_frame),
+     .flush          = decode_flush,
+-    .p.capabilities = AV_CODEC_CAP_DR1,
++    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+     .p.max_lowres   = 3,
+     .p.priv_class   = &mjpegdec_class,
+     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_mjpeg_profiles),
+     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP |
+                       FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
++                      FF_CODEC_CAP_SETS_PKT_DTS |
+                       FF_CODEC_CAP_ICC_PROFILES,
+     .hw_configs     = (const AVCodecHWConfigInternal *const []) {
+ #if CONFIG_MJPEG_NVDEC_HWACCEL
+diff --git a/libavcodec/mjpegdec.h b/libavcodec/mjpegdec.h
+index 33fff4106f..e564e89ac7 100644
+--- a/libavcodec/mjpegdec.h
++++ b/libavcodec/mjpegdec.h
+@@ -169,6 +169,9 @@ typedef struct MJpegDecodeContext {
+     enum AVPixelFormat hwaccel_sw_pix_fmt;
+     enum AVPixelFormat hwaccel_pix_fmt;
+     int hwaccel_refused;    ///< a hwaccel returned AVERROR(ENOSYS) for an image
++    AVFrame *held_frame;    ///< frame held back for an asynchronous hwaccel
++    AVFrame *held_swap;
++    int held;               ///< held_frame has a frame
+     void *hwaccel_picture_private;
+     struct JLSState *jls_state;
+ 

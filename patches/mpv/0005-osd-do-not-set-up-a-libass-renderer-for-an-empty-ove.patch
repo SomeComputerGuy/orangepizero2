@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 00:30:00 +0000
+Subject: [PATCH 5/5] osd: do not set up a libass renderer for an empty overlay
+
+osd-overlay creates a libass renderer for every new overlay, on the
+core thread. Setting up its fonts takes 30 to 50 ms on a Cortex-A53.
+The OSC sends its (empty) overlay right after playback restart, so the
+core thread queues the second video frame that much late and the VO
+drops it: one or more dropped frames at the start of every 60 fps file.
+
+Create the renderer when the overlay first has data or its bounds are
+asked for.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sub/osd_libass.c | 20 ++++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/sub/osd_libass.c b/sub/osd_libass.c
+index 8e79bd8..7c070a0 100644
+--- a/sub/osd_libass.c
++++ b/sub/osd_libass.c
+@@ -94,12 +94,14 @@ void osd_destroy_backend(struct osd_state *osd)
+ 
+ static void update_playres(struct ass_state *ass, struct mp_osd_res *vo_res)
+ {
++    ass->vo_res = *vo_res;
++
+     ASS_Track *track = ass->track;
++    if (!track)
++        return;
+     int old_res_x = track->PlayResX;
+     int old_res_y = track->PlayResY;
+ 
+-    ass->vo_res = *vo_res;
+-
+     double aspect = 1.0 * vo_res->w / MPMAX(vo_res->h, 1);
+     if (vo_res->display_par > 0)
+         aspect = aspect / vo_res->display_par;
+@@ -525,11 +527,17 @@ static void update_osd(struct osd_state *osd, struct osd_object *obj)
+ }
+ 
+ static void update_external(struct osd_state *osd, struct osd_object *obj,
+-                            struct osd_external *ext)
++                            struct osd_external *ext, bool need_track)
+ {
+     bstr t = bstr0(ext->ov.data);
+     ext->ass.res_x = ext->ov.res_x;
+     ext->ass.res_y = ext->ov.res_y;
++
++    // A new renderer loads the system fonts, which stalls the caller for
++    // tens of milliseconds on slow machines. An empty overlay needs none.
++    if (!ext->ass.render && !t.len && !need_track)
++        return;
++
+     create_ass_track(osd, obj, &ext->ass);
+ 
+     clear_ass(&ext->ass);
+@@ -610,7 +618,7 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
+     entry->ov.z = ov->z;
+     entry->ov.hidden = ov->hidden;
+ 
+-    update_external(osd, obj, entry);
++    update_external(osd, obj, entry, ov->out_rc);
+ 
+     if (zorder_changed) {
+         qsort(obj->externals, obj->num_externals, sizeof(obj->externals[0]),
+@@ -662,13 +670,13 @@ void osd_set_external_remove_owner(struct osd_state *osd, void *owner)
+ static void append_ass(struct ass_state *ass, struct mp_osd_res *res,
+                        ASS_Image **img_list, bool *changed)
+ {
++    update_playres(ass, res);
++
+     if (!ass->render || !ass->track) {
+         *img_list = NULL;
+         return;
+     }
+ 
+-    update_playres(ass, res);
+-
+     ass_set_frame_size(ass->render, res->w, res->h);
+     ass_set_pixel_aspect(ass->render, res->display_par);
+ 

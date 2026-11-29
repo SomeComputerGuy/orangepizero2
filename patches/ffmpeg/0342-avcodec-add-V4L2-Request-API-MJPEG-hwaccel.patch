@@ -1,0 +1,767 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 04:26:10 +0000
+Subject: [PATCH] avcodec: add V4L2 Request API MJPEG hwaccel
+
+Some stateless decoder drivers decode baseline JPEG on the node of
+their other codecs (Cedrus on Allwinner SoCs): the OUTPUT format is
+V4L2_PIX_FMT_JPEG, the driver parses the image itself and a request
+carries one image and no controls.
+
+Add a hwaccel for the MJPEG decoder on top of the common V4L2 Request
+API code. The image handed to the driver is written from the decoder
+state rather than copied from the packet: it has the tables of earlier
+packets and the default Huffman tables of Motion JPEG, the luma tables
+in destination 0 and the chroma tables in destination 1.
+
+The hwaccel takes sequential 8-bit images of three components with 1x1
+chroma sampling and 4:2:0, 4:2:2, 4:4:4 or 4:1:1 luma sampling, in one
+interleaved scan, whose Cb and Cr components use tables of the same
+content. That is checked when the hwaccel is set up, with a look ahead
+to the scan header, so that other images (greyscale, progressive,
+separate scans, ...) are decoded in software from the start. The frames
+are in the 4:2:0 format of the driver.
+
+An image that passes these checks and still cannot be decoded (tables
+that change later in the stream, an image larger than the coded data
+buffers) makes the hwaccel return AVERROR(ENOSYS). The MJPEG decoder
+then negotiates the format again at the next image without the hardware
+formats, so the stream is decoded in software from that image on (the
+refused image itself is an error). The picture data of the hwaccel is
+now freed when end_frame fails and before it is allocated again.
+
+A driver that parses the image can refuse it and then returns the
+CAPTURE buffer with V4L2_BUF_FLAG_ERROR and no picture in it. The common
+code now keeps that flag per buffer, and the frames of a hwaccel that
+asks for it fail with AVERROR_INVALIDDATA instead of being output.
+
+  ffmpeg -hwaccel v4l2request -hwaccel_output_format drm_prime \
+         -i in.mkv -f null -
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ configure                       |   2 +
+ libavcodec/Makefile             |   1 +
+ libavcodec/hwaccels.h           |   1 +
+ libavcodec/mjpegdec.c           |  39 ++-
+ libavcodec/mjpegdec.h           |   1 +
+ libavcodec/v4l2_request.c       |  28 +-
+ libavcodec/v4l2_request.h       |   4 +
+ libavcodec/v4l2_request_mjpeg.c | 483 ++++++++++++++++++++++++++++++++
+ 8 files changed, 550 insertions(+), 9 deletions(-)
+ create mode 100644 libavcodec/v4l2_request_mjpeg.c
+
+diff --git a/configure b/configure
+index 1c1bf84123..fbe8e13d1f 100755
+--- a/configure
++++ b/configure
+@@ -3432,6 +3432,8 @@ hevc_vulkan_hwaccel_deps="vulkan"
+ hevc_vulkan_hwaccel_select="hevc_decoder"
+ mjpeg_nvdec_hwaccel_deps="nvdec"
+ mjpeg_nvdec_hwaccel_select="mjpeg_decoder"
++mjpeg_v4l2request_hwaccel_deps="v4l2_request"
++mjpeg_v4l2request_hwaccel_select="mjpeg_decoder"
+ mjpeg_vaapi_hwaccel_deps="vaapi"
+ mjpeg_vaapi_hwaccel_select="mjpeg_decoder"
+ mpeg1_nvdec_hwaccel_deps="nvdec"
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index c6d9868330..1c129492d8 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -1085,6 +1085,7 @@ OBJS-$(CONFIG_HEVC_VAAPI_HWACCEL)         += vaapi_hevc.o h265_profile_level.o
+ OBJS-$(CONFIG_HEVC_VDPAU_HWACCEL)         += vdpau_hevc.o h265_profile_level.o
+ OBJS-$(CONFIG_HEVC_VULKAN_HWACCEL)        += vulkan_decode.o vulkan_hevc.o
+ OBJS-$(CONFIG_MJPEG_NVDEC_HWACCEL)        += nvdec_mjpeg.o
++OBJS-$(CONFIG_MJPEG_V4L2REQUEST_HWACCEL)  += v4l2_request_mjpeg.o
+ OBJS-$(CONFIG_MJPEG_VAAPI_HWACCEL)        += vaapi_mjpeg.o
+ OBJS-$(CONFIG_MPEG1_NVDEC_HWACCEL)        += nvdec_mpeg12.o
+ OBJS-$(CONFIG_MPEG1_VDPAU_HWACCEL)        += vdpau_mpeg12.o
+diff --git a/libavcodec/hwaccels.h b/libavcodec/hwaccels.h
+index 45c67baf00..55c142cb42 100644
+--- a/libavcodec/hwaccels.h
++++ b/libavcodec/hwaccels.h
+@@ -58,6 +58,7 @@ extern const struct FFHWAccel ff_hevc_vdpau_hwaccel;
+ extern const struct FFHWAccel ff_hevc_videotoolbox_hwaccel;
+ extern const struct FFHWAccel ff_hevc_vulkan_hwaccel;
+ extern const struct FFHWAccel ff_mjpeg_nvdec_hwaccel;
++extern const struct FFHWAccel ff_mjpeg_v4l2request_hwaccel;
+ extern const struct FFHWAccel ff_mjpeg_vaapi_hwaccel;
+ extern const struct FFHWAccel ff_mpeg1_nvdec_hwaccel;
+ extern const struct FFHWAccel ff_mpeg1_v4l2request_hwaccel;
+diff --git a/libavcodec/mjpegdec.c b/libavcodec/mjpegdec.c
+index 9266fd9d13..f343e10d95 100644
+--- a/libavcodec/mjpegdec.c
++++ b/libavcodec/mjpegdec.c
+@@ -304,6 +304,19 @@ int ff_mjpeg_decode_dht(MJpegDecodeContext *s)
+     return 0;
+ }
+ 
++/*
++ * A hwaccel returns AVERROR(ENOSYS) for an image it cannot decode: the
++ * format is negotiated again at the next image, without the hardware
++ * formats, and the software decoder takes the stream from there.
++ */
++static void mjpeg_hwaccel_failed(MJpegDecodeContext *s, int err)
++{
++    if (err == AVERROR(ENOSYS)) {
++        s->hwaccel_sw_pix_fmt = AV_PIX_FMT_NONE;
++        s->hwaccel_refused    = 1;
++    }
++}
++
+ int ff_mjpeg_decode_sof(MJpegDecodeContext *s)
+ {
+     int len, nb_components, i, width, height, bits, ret, size_change;
+@@ -752,11 +765,16 @@ int ff_mjpeg_decode_sof(MJpegDecodeContext *s)
+ #endif
+ #if CONFIG_MJPEG_VAAPI_HWACCEL
+                 AV_PIX_FMT_VAAPI,
++#endif
++#if CONFIG_MJPEG_V4L2REQUEST_HWACCEL
++                AV_PIX_FMT_DRM_PRIME,
+ #endif
+                 s->avctx->pix_fmt,
+                 AV_PIX_FMT_NONE,
+             };
+-            s->hwaccel_pix_fmt = ff_get_format(s->avctx, pix_fmts);
++            s->hwaccel_pix_fmt = ff_get_format(s->avctx, s->hwaccel_refused ?
++                                               pix_fmts + FF_ARRAY_ELEMS(pix_fmts) - 2 :
++                                               pix_fmts);
+             if (s->hwaccel_pix_fmt < 0)
+                 return AVERROR(EINVAL);
+ 
+@@ -819,6 +837,7 @@ int ff_mjpeg_decode_sof(MJpegDecodeContext *s)
+ 
+     if (s->avctx->hwaccel) {
+         const FFHWAccel *hwaccel = ffhwaccel(s->avctx->hwaccel);
++        av_freep(&s->hwaccel_picture_private);
+         s->hwaccel_picture_private =
+             av_mallocz(hwaccel->frame_priv_data_size);
+         if (!s->hwaccel_picture_private)
+@@ -826,8 +845,10 @@ int ff_mjpeg_decode_sof(MJpegDecodeContext *s)
+ 
+         ret = hwaccel->start_frame(s->avctx, NULL, s->raw_image_buffer,
+                                    s->raw_image_buffer_size);
+-        if (ret < 0)
++        if (ret < 0) {
++            mjpeg_hwaccel_failed(s, ret);
+             return ret;
++        }
+     }
+ 
+     return 0;
+@@ -1791,8 +1812,10 @@ int ff_mjpeg_decode_sos(MJpegDecodeContext *s)
+         mjpeg_find_raw_scan_data(s, &buf_ptr, &buf_size);
+ 
+         ret = FF_HW_CALL(s->avctx, decode_slice, buf_ptr, buf_size);
+-        if (ret < 0)
++        if (ret < 0) {
++            mjpeg_hwaccel_failed(s, ret);
+             return ret;
++        }
+ 
+     } else {
+         if (s->lossless) {
+@@ -2568,10 +2591,11 @@ eoi_parser:
+             }
+             if (avctx->hwaccel) {
+                 ret = FF_HW_SIMPLE_CALL(avctx, end_frame);
+-                if (ret < 0)
+-                    return ret;
+-
+                 av_freep(&s->hwaccel_picture_private);
++                if (ret < 0) {
++                    mjpeg_hwaccel_failed(s, ret);
++                    goto fail;
++                }
+             }
+             if ((ret = av_frame_ref(frame, s->picture_ptr)) < 0)
+                 return ret;
+@@ -2994,6 +3018,9 @@ const FFCodec ff_mjpeg_decoder = {
+ #endif
+ #if CONFIG_MJPEG_VAAPI_HWACCEL
+                         HWACCEL_VAAPI(mjpeg),
++#endif
++#if CONFIG_MJPEG_V4L2REQUEST_HWACCEL
++                        HWACCEL_V4L2REQUEST(mjpeg),
+ #endif
+                         NULL
+                     },
+diff --git a/libavcodec/mjpegdec.h b/libavcodec/mjpegdec.h
+index 29fe5db03e..33fff4106f 100644
+--- a/libavcodec/mjpegdec.h
++++ b/libavcodec/mjpegdec.h
+@@ -168,6 +168,7 @@ typedef struct MJpegDecodeContext {
+ 
+     enum AVPixelFormat hwaccel_sw_pix_fmt;
+     enum AVPixelFormat hwaccel_pix_fmt;
++    int hwaccel_refused;    ///< a hwaccel returned AVERROR(ENOSYS) for an image
+     void *hwaccel_picture_private;
+     struct JLSState *jls_state;
+ 
+diff --git a/libavcodec/v4l2_request.c b/libavcodec/v4l2_request.c
+index b20400023f..134929b188 100644
+--- a/libavcodec/v4l2_request.c
++++ b/libavcodec/v4l2_request.c
+@@ -220,8 +220,13 @@ static int v4l2_request_dequeue_buffer(V4L2RequestContext *ctx,
+     // Mark the buffer as dequeued
+     if (V4L2_TYPE_IS_OUTPUT(buffer.type))
+         ctx->queued_output &= ~(1 << buffer.index);
+-    else
++    else {
+         ctx->queued_capture &= ~(UINT64_C(1) << buffer.index);
++        if (buffer.flags & V4L2_BUF_FLAG_ERROR)
++            ctx->error_capture |= UINT64_C(1) << buffer.index;
++        else
++            ctx->error_capture &= ~(UINT64_C(1) << buffer.index);
++    }
+ 
+     return 0;
+ }
+@@ -521,6 +526,8 @@ int ff_v4l2_request_decode_frame(AVCodecContext *avctx,
+ struct V4L2RequestSession {
+     AVMutex mutex;
+     V4L2RequestContext *ctx;
++    // CAPTURE buffers with a reported error when the session was closed
++    uint64_t error_capture;
+ };
+ 
+ static void v4l2_request_session_free(AVRefStructOpaque opaque, void *obj)
+@@ -548,8 +555,19 @@ static int v4l2_request_post_process(void *logctx, AVFrame *frame)
+ 
+     // Wait on CAPTURE buffer before returning the frame to application
+     ff_mutex_lock(&session->mutex);
+-    if (session->ctx)
+-        ret = v4l2_request_wait_on_capture(session->ctx, index);
++    if (session->ctx) {
++        V4L2RequestContext *ctx = session->ctx;
++
++        ret = v4l2_request_wait_on_capture(ctx, index);
++        if (!ret && ctx->report_capture_errors) {
++            ff_mutex_lock(&ctx->mutex);
++            if (ctx->error_capture & (UINT64_C(1) << index))
++                ret = AVERROR_INVALIDDATA;
++            ff_mutex_unlock(&ctx->mutex);
++        }
++    } else if (session->error_capture & (UINT64_C(1) << index)) {
++        ret = AVERROR_INVALIDDATA;
++    }
+     ff_mutex_unlock(&session->mutex);
+     if (ret)
+         return ret;
+@@ -919,6 +937,10 @@ int ff_v4l2_request_uninit(AVCodecContext *avctx)
+     // Frames of this session still to be returned need no more waiting
+     if (ctx->session) {
+         ff_mutex_lock(&ctx->session->mutex);
++        // A buffer that is still queued here was not decoded either
++        if (ctx->report_capture_errors)
++            ctx->session->error_capture = ctx->error_capture |
++                                          ctx->queued_capture;
+         ctx->session->ctx = NULL;
+         ff_mutex_unlock(&ctx->session->mutex);
+         av_refstruct_unref(&ctx->session);
+diff --git a/libavcodec/v4l2_request.h b/libavcodec/v4l2_request.h
+index 38b4e4ab7c..2bedd7c27a 100644
+--- a/libavcodec/v4l2_request.h
++++ b/libavcodec/v4l2_request.h
+@@ -53,6 +53,10 @@ typedef struct V4L2RequestContext {
+     uint32_t queued_output;
+     uint32_t queued_request;
+     uint64_t queued_capture;
++    // CAPTURE buffers the driver returned with V4L2_BUF_FLAG_ERROR
++    uint64_t error_capture;
++    // Fail the frames of such buffers, for drivers that parse the bitstream
++    bool report_capture_errors;
+     struct v4l2_ext_control *init_controls;
+     int nb_init_controls;
+     bool own_frames_ctx;
+diff --git a/libavcodec/v4l2_request_mjpeg.c b/libavcodec/v4l2_request_mjpeg.c
+new file mode 100644
+index 0000000000..422caf2879
+--- /dev/null
++++ b/libavcodec/v4l2_request_mjpeg.c
+@@ -0,0 +1,483 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "config.h"
++
++#include <string.h>
++
++#include "libavutil/hwcontext_v4l2request_internal.h"
++#include "libavutil/intreadwrite.h"
++#include "bytestream.h"
++#include "hwaccel_internal.h"
++#include "hwconfig.h"
++#include "internal.h"
++#include "mjpeg.h"
++#include "mjpegdec.h"
++#include "v4l2_request.h"
++
++/*
++ * V4L2_PIX_FMT_JPEG decoders that take requests (Cedrus) parse the image
++ * themselves: a request carries one baseline JPEG image and no controls.
++ * The image is written from the decoder state instead of copied from the
++ * packet, so that tables of earlier packets and the default Huffman tables
++ * of Motion JPEG are part of it, and with the luma tables in destination 0
++ * and the chroma tables in destination 1 whatever the stream calls them.
++ */
++
++// SOI, 2 DQT, SOF0 of 3 components, 4 DHT, DRI, SOS of 3 components
++#define V4L2_REQUEST_MJPEG_HEADER_SIZE (2 + 2 * 69 + 19 + 4 * (21 + 256) + 6 + 14)
++
++typedef struct V4L2RequestControlsMJPEG {
++    V4L2RequestPictureContext pic;
++    int scans;
++    int failed;
++} V4L2RequestControlsMJPEG;
++
++static int v4l2_request_mjpeg_huff_count(const MJpegDecodeContext *s,
++                                         int class, int index)
++{
++    int count = 0;
++
++    for (int i = 0; i < 16; i++)
++        count += s->raw_huffman_lengths[class][index][i];
++
++    return count;
++}
++
++static int v4l2_request_mjpeg_huff_equal(const MJpegDecodeContext *s,
++                                         int class, int a, int b)
++{
++    int count = v4l2_request_mjpeg_huff_count(s, class, a);
++
++    return a == b ||
++           (!memcmp(s->raw_huffman_lengths[class][a],
++                    s->raw_huffman_lengths[class][b], 16) &&
++            count <= 256 &&
++            !memcmp(s->raw_huffman_values[class][a],
++                    s->raw_huffman_values[class][b], count));
++}
++
++static int v4l2_request_mjpeg_quant_equal(const MJpegDecodeContext *s,
++                                          int a, int b)
++{
++    return a == b || !memcmp(s->quant_matrixes[a], s->quant_matrixes[b],
++                             sizeof(s->quant_matrixes[a]));
++}
++
++/*
++ * Baseline images of three components with 1x1 chroma, in one of the
++ * sampling layouts a 4:2:0 output can be made from.
++ */
++static int v4l2_request_mjpeg_check_frame(AVCodecContext *avctx)
++{
++    const MJpegDecodeContext *s = avctx->priv_data;
++    int luma = s->h_count[0] << 4 | s->v_count[0];
++
++    if (s->lossless || s->ls || s->progressive || s->rgb || s->bayer ||
++        s->bits != 8 || s->nb_components != 3 || s->interlaced ||
++        s->flipped || avctx->lowres)
++        return AVERROR(ENOSYS);
++
++    // The decoder swaps the chroma components of these streams
++    if (avctx->codec_tag == MKTAG('M', 'T', 'S', 'J'))
++        return AVERROR(ENOSYS);
++
++    if (s->h_count[1] != 1 || s->v_count[1] != 1 ||
++        s->h_count[2] != 1 || s->v_count[2] != 1)
++        return AVERROR(ENOSYS);
++
++    if (luma != 0x22 && luma != 0x21 && luma != 0x11 && luma != 0x41)
++        return AVERROR(ENOSYS);
++
++    switch (avctx->sw_pix_fmt) {
++    case AV_PIX_FMT_YUVJ420P:
++    case AV_PIX_FMT_YUVJ422P:
++    case AV_PIX_FMT_YUVJ444P:
++    case AV_PIX_FMT_YUVJ411P:
++    case AV_PIX_FMT_YUV420P:
++    case AV_PIX_FMT_YUV422P:
++    case AV_PIX_FMT_YUV444P:
++    case AV_PIX_FMT_YUV411P:
++        break;
++    default:
++        return AVERROR(ENOSYS);
++    }
++
++    return 0;
++}
++
++/*
++ * Look ahead from the frame header to the scan header of the image: one
++ * interleaved scan of the three components, with one set of tables for luma
++ * and one shared by Cb and Cr (compared by content). Run when the hwaccel is
++ * set up, so that other images are decoded in software from the start.
++ */
++static int v4l2_request_mjpeg_check_scan(AVCodecContext *avctx)
++{
++    const MJpegDecodeContext *s = avctx->priv_data;
++    GetByteContext gb = s->gB;
++    const uint8_t *huff[2][4] = { 0 }, *quant[4] = { 0 };
++    int quant16[4] = { 0 };
++
++    while (bytestream2_get_bytes_left(&gb) >= 4) {
++        const uint8_t *seg;
++        int marker, len;
++
++        if (bytestream2_get_byteu(&gb) != 0xff)
++            return 0;
++        do {
++            marker = bytestream2_get_byte(&gb);
++        } while (marker == 0xff);
++        len = bytestream2_get_be16(&gb) - 2;
++        if (len < 0 || len > bytestream2_get_bytes_left(&gb))
++            return 0;
++        seg = gb.buffer;
++
++        switch (marker) {
++        case DQT:
++            for (int i = 0; i < len;) {
++                int pq = seg[i] >> 4, tq = seg[i] & 15;
++                int size = 1 + (pq ? 128 : 64);
++
++                if (tq > 3 || i + size > len)
++                    return 0;
++                quant[tq] = seg + i + 1;
++                quant16[tq] = pq;
++                i += size;
++            }
++            break;
++        case DHT:
++            for (int i = 0; i + 17 <= len;) {
++                int tc = seg[i] >> 4, th = seg[i] & 15, count = 0;
++
++                for (int j = 0; j < 16; j++)
++                    count += seg[i + 1 + j];
++                if (tc > 1 || th > 3 || count > 256 || i + 17 + count > len)
++                    return 0;
++                huff[tc][th] = seg + i + 1;
++                i += 17 + count;
++            }
++            break;
++        case SOS: {
++            int index[2][3];
++
++            if (len < 7 || seg[0] != 3)
++                return AVERROR(ENOSYS);
++            for (int i = 0; i < 3; i++) {
++                if (seg[1 + 2 * i] != s->component_id[i])
++                    return AVERROR(ENOSYS);
++                index[0][i] = seg[2 + 2 * i] >> 4;
++                index[1][i] = seg[2 + 2 * i] & 15;
++                if (index[0][i] > 3 || index[1][i] > 3)
++                    return 0;
++            }
++
++            for (int i = 0; i < 3; i++) {
++                int index = s->quant_index[i];
++
++                if (quant16[index])
++                    return AVERROR(ENOSYS);
++                for (int j = 0; j < 64 && !quant[index]; j++)
++                    if (s->quant_matrixes[index][j] > 255)
++                        return AVERROR(ENOSYS);
++            }
++            if (s->quant_index[1] != s->quant_index[2]) {
++                const uint8_t *a = quant[s->quant_index[1]];
++                const uint8_t *b = quant[s->quant_index[2]];
++
++                for (int i = 0; i < 64; i++)
++                    if ((a ? a[i] : s->quant_matrixes[s->quant_index[1]][i]) !=
++                        (b ? b[i] : s->quant_matrixes[s->quant_index[2]][i]))
++                        return AVERROR(ENOSYS);
++            }
++
++            for (int class = 0; class < 2; class++) {
++                int cb = index[class][1], cr = index[class][2], count = 0;
++                const uint8_t *a = huff[class][cb], *b = huff[class][cr];
++                const uint8_t *a_bits = a ? a : s->raw_huffman_lengths[class][cb];
++                const uint8_t *b_bits = b ? b : s->raw_huffman_lengths[class][cr];
++                const uint8_t *a_vals = a ? a + 16 : s->raw_huffman_values[class][cb];
++                const uint8_t *b_vals = b ? b + 16 : s->raw_huffman_values[class][cr];
++
++                if (cb == cr)
++                    continue;
++                for (int i = 0; i < 16; i++)
++                    count += a_bits[i];
++                if (count > 256 || memcmp(a_bits, b_bits, 16) ||
++                    memcmp(a_vals, b_vals, count))
++                    return AVERROR(ENOSYS);
++            }
++            return 0;
++        }
++        case SOF0: case SOF1: case SOF2: case SOF3: case EOI: case SOI:
++            return 0;
++        }
++
++        bytestream2_skipu(&gb, len);
++    }
++
++    return 0;
++}
++
++static int v4l2_request_mjpeg_start_frame(AVCodecContext *avctx,
++                                          av_unused const AVBufferRef *buf_ref,
++                                          av_unused const uint8_t *buffer,
++                                          av_unused uint32_t size)
++{
++    const MJpegDecodeContext *s = avctx->priv_data;
++    V4L2RequestControlsMJPEG *controls = s->hwaccel_picture_private;
++    int ret;
++
++    ret = v4l2_request_mjpeg_check_frame(avctx);
++    if (ret < 0) {
++        av_log(avctx, AV_LOG_ERROR, "Image is not supported by the hwaccel\n");
++        return ret;
++    }
++
++    controls->scans = 0;
++    controls->failed = 0;
++
++    return ff_v4l2_request_start_frame(avctx, &controls->pic, s->picture_ptr);
++}
++
++static uint8_t *v4l2_request_mjpeg_put_dqt(const MJpegDecodeContext *s,
++                                           uint8_t *p, int dst, int index)
++{
++    bytestream_put_be16(&p, 0xff00 | DQT);
++    bytestream_put_be16(&p, 2 + 1 + 64);
++    bytestream_put_byte(&p, dst);
++    for (int i = 0; i < 64; i++)
++        bytestream_put_byte(&p, s->quant_matrixes[index][i]);
++
++    return p;
++}
++
++static uint8_t *v4l2_request_mjpeg_put_dht(const MJpegDecodeContext *s,
++                                           uint8_t *p, int class, int dst,
++                                           int index)
++{
++    int count = v4l2_request_mjpeg_huff_count(s, class, index);
++
++    bytestream_put_be16(&p, 0xff00 | DHT);
++    bytestream_put_be16(&p, 2 + 1 + 16 + count);
++    bytestream_put_byte(&p, class << 4 | dst);
++    bytestream_put_buffer(&p, s->raw_huffman_lengths[class][index], 16);
++    bytestream_put_buffer(&p, s->raw_huffman_values[class][index], count);
++
++    return p;
++}
++
++static int v4l2_request_mjpeg_write_image(AVCodecContext *avctx,
++                                          const uint8_t *buffer, uint32_t size)
++{
++    const MJpegDecodeContext *s = avctx->priv_data;
++    V4L2RequestControlsMJPEG *controls = s->hwaccel_picture_private;
++    uint8_t header[V4L2_REQUEST_MJPEG_HEADER_SIZE], eoi[2], *p = header;
++    int ret;
++
++    // One interleaved scan with the components in frame order
++    if (controls->scans++ || controls->failed || s->nb_components_sos != 3 ||
++        s->comp_index[0] != 0 || s->comp_index[1] != 1 || s->comp_index[2] != 2) {
++        av_log(avctx, AV_LOG_ERROR, "Scan layout is not supported by the hwaccel\n");
++        return AVERROR(ENOSYS);
++    }
++
++    // One set of tables for luma and one shared by both chroma components
++    for (int i = 0; i < 64; i++) {
++        if (s->quant_matrixes[s->quant_index[0]][i] > 255 ||
++            s->quant_matrixes[s->quant_index[1]][i] > 255) {
++            av_log(avctx, AV_LOG_ERROR, "16-bit quantisation tables are not supported by the hwaccel\n");
++            return AVERROR(ENOSYS);
++        }
++    }
++    if (!v4l2_request_mjpeg_quant_equal(s, s->quant_index[1], s->quant_index[2]) ||
++        !v4l2_request_mjpeg_huff_equal(s, 0, s->dc_index[1], s->dc_index[2]) ||
++        !v4l2_request_mjpeg_huff_equal(s, 1, s->ac_index[1], s->ac_index[2])) {
++        av_log(avctx, AV_LOG_ERROR, "Different tables for Cb and Cr are not supported by the hwaccel\n");
++        return AVERROR(ENOSYS);
++    }
++    for (int i = 0; i < 2; i++) {
++        if (v4l2_request_mjpeg_huff_count(s, 0, s->dc_index[i]) > 256 ||
++            v4l2_request_mjpeg_huff_count(s, 1, s->ac_index[i]) > 256)
++            return AVERROR_INVALIDDATA;
++    }
++
++    bytestream_put_be16(&p, 0xff00 | SOI);
++
++    p = v4l2_request_mjpeg_put_dqt(s, p, 0, s->quant_index[0]);
++    p = v4l2_request_mjpeg_put_dqt(s, p, 1, s->quant_index[1]);
++
++    bytestream_put_be16(&p, 0xff00 | SOF0);
++    bytestream_put_be16(&p, 2 + 6 + 3 * 3);
++    bytestream_put_byte(&p, 8);
++    bytestream_put_be16(&p, s->height);
++    bytestream_put_be16(&p, s->width);
++    bytestream_put_byte(&p, 3);
++    for (int i = 0; i < 3; i++) {
++        bytestream_put_byte(&p, i + 1);
++        bytestream_put_byte(&p, s->h_count[i] << 4 | s->v_count[i]);
++        bytestream_put_byte(&p, !!i);
++    }
++
++    for (int i = 0; i < 2; i++) {
++        p = v4l2_request_mjpeg_put_dht(s, p, 0, i, s->dc_index[i]);
++        p = v4l2_request_mjpeg_put_dht(s, p, 1, i, s->ac_index[i]);
++    }
++
++    if (s->restart_interval) {
++        bytestream_put_be16(&p, 0xff00 | DRI);
++        bytestream_put_be16(&p, 4);
++        bytestream_put_be16(&p, s->restart_interval);
++    }
++
++    bytestream_put_be16(&p, 0xff00 | SOS);
++    bytestream_put_be16(&p, 2 + 1 + 3 * 2 + 3);
++    bytestream_put_byte(&p, 3);
++    for (int i = 0; i < 3; i++) {
++        bytestream_put_byte(&p, i + 1);
++        bytestream_put_byte(&p, !!i << 4 | !!i);
++    }
++    bytestream_put_byte(&p, 0);
++    bytestream_put_byte(&p, 63);
++    bytestream_put_byte(&p, 0);
++
++    ret = ff_v4l2_request_append_output(avctx, &controls->pic, header, p - header);
++    if (ret < 0)
++        return ret;
++
++    ret = ff_v4l2_request_append_output(avctx, &controls->pic, buffer, size);
++    if (ret < 0)
++        return ret;
++
++    AV_WB16(eoi, 0xff00 | EOI);
++
++    return ff_v4l2_request_append_output(avctx, &controls->pic, eoi, sizeof(eoi));
++}
++
++/*
++ * AVERROR(ENOSYS) tells the decoder that the image is one for software,
++ * which takes the stream from the next image on.
++ */
++static int v4l2_request_mjpeg_decode_slice(AVCodecContext *avctx,
++                                           const uint8_t *buffer, uint32_t size)
++{
++    const MJpegDecodeContext *s = avctx->priv_data;
++    V4L2RequestControlsMJPEG *controls = s->hwaccel_picture_private;
++    int ret;
++
++    ret = v4l2_request_mjpeg_write_image(avctx, buffer, size);
++    if (ret < 0) {
++        controls->failed = 1;
++        // An image larger than the coded data buffers
++        if (ret == AVERROR(ENOMEM))
++            ret = AVERROR(ENOSYS);
++    }
++
++    return ret;
++}
++
++static int v4l2_request_mjpeg_end_frame(AVCodecContext *avctx)
++{
++    const MJpegDecodeContext *s = avctx->priv_data;
++    V4L2RequestControlsMJPEG *controls = s->hwaccel_picture_private;
++
++    // Set by a comment segment, possibly after the frame header
++    if (s->flipped)
++        return AVERROR(ENOSYS);
++
++    if (controls->scans != 1 || controls->failed)
++        return AVERROR_INVALIDDATA;
++
++    return ff_v4l2_request_decode_frame(avctx, &controls->pic, NULL, 0);
++}
++
++static int v4l2_request_mjpeg_post_frames_ctx(AVCodecContext *avctx)
++{
++    const MJpegDecodeContext *s = avctx->priv_data;
++    const V4L2RequestContext *ctx = avctx->internal->hwaccel_priv_data;
++    const struct v4l2_format *format = &ctx->fctxi->capture.format;
++    uint32_t pitch = V4L2_TYPE_IS_MULTIPLANAR(format->type) ?
++                     format->fmt.pix_mp.plane_fmt[0].bytesperline :
++                     format->fmt.pix.bytesperline;
++
++#ifdef V4L2_PIX_FMT_NV12_32L32
++    // Chroma of 4:1:1 images is resampled by the driver, in linear formats only
++    if (s->h_count[0] == 4 &&
++        (V4L2_TYPE_IS_MULTIPLANAR(format->type) ?
++         format->fmt.pix_mp.pixelformat : format->fmt.pix.pixelformat) ==
++        V4L2_PIX_FMT_NV12_32L32)
++        return AVERROR(ENOSYS);
++#endif
++
++    // The decoder writes whole MCUs, which have to fit in a line
++    if (FFALIGN(s->width, 8 * s->h_count[0]) > pitch) {
++        av_log(avctx, AV_LOG_VERBOSE, "Width %d in MCUs of %d does not fit the line stride %u\n",
++               s->width, 8 * s->h_count[0], pitch);
++        return AVERROR(ENOSYS);
++    }
++
++    return 0;
++}
++
++static int v4l2_request_mjpeg_init(AVCodecContext *avctx)
++{
++    V4L2RequestContext *ctx = avctx->internal->hwaccel_priv_data;
++    int ret;
++
++    ret = v4l2_request_mjpeg_check_frame(avctx);
++    if (ret >= 0)
++        ret = v4l2_request_mjpeg_check_scan(avctx);
++    if (ret < 0) {
++        av_log(avctx, AV_LOG_VERBOSE, "Image layout is not supported by the hwaccel\n");
++        return ret;
++    }
++
++    ret = ff_v4l2_request_init(avctx, NULL, 0,
++                               v4l2_request_mjpeg_post_frames_ctx);
++    if (ret < 0)
++        return ret;
++
++    // The driver parses the image: a refused one leaves no picture at all
++    ctx->report_capture_errors = true;
++
++    return 0;
++}
++
++static int v4l2_request_mjpeg_frame_params(AVCodecContext *avctx,
++                                           AVBufferRef *hw_frames_ctx)
++{
++    return ff_v4l2_request_frame_params(avctx, hw_frames_ctx,
++                                        V4L2_PIX_FMT_JPEG, 8);
++}
++
++const FFHWAccel ff_mjpeg_v4l2request_hwaccel = {
++    .p.name             = "mjpeg_v4l2request",
++    .p.type             = AVMEDIA_TYPE_VIDEO,
++    .p.id               = AV_CODEC_ID_MJPEG,
++    .p.pix_fmt          = AV_PIX_FMT_DRM_PRIME,
++    .start_frame        = v4l2_request_mjpeg_start_frame,
++    .decode_slice       = v4l2_request_mjpeg_decode_slice,
++    .end_frame          = v4l2_request_mjpeg_end_frame,
++    .flush              = ff_v4l2_request_flush,
++    .frame_priv_data_size = sizeof(V4L2RequestControlsMJPEG),
++    .init               = v4l2_request_mjpeg_init,
++    .uninit             = ff_v4l2_request_uninit,
++    .priv_data_size     = sizeof(V4L2RequestContext),
++    .frame_params       = v4l2_request_mjpeg_frame_params,
++    .caps_internal      = HWACCEL_CAP_ASYNC_SAFE,
++};

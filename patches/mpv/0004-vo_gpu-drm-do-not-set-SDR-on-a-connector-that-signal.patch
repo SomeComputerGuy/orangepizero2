@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 00:30:00 +0000
+Subject: [PATCH 4/5] vo_gpu/drm: do not set SDR on a connector that signals SDR
+
+The first page flip that follows the first rendered frame sets the
+Colorspace and HDR_OUTPUT_METADATA connector properties, also when the
+target is SDR and the connector has neither set. Drivers such as dw-hdmi
+and vc4 do a full modeset when the HDR metadata change. That flip is
+queued after the first frame was reported as shown, so the screen goes
+blank and the VO stalls (about 150 ms on an Allwinner H616) while the
+playback clock already runs, and the frames that are late afterwards are
+dropped: 12 to 19 frames at the start of every 1080p60 file with
+--vo=gpu --gpu-context=drm.
+
+Leave the properties alone while the target is SDR and the connector
+signals SDR (default colorimetry; no HDR metadata, or metadata with the
+SDR EOTF). The same applies to the restore at uninit. HDR targets, and
+going back to SDR after HDR, are set as before; once SDR is set, a
+later SDR target with other metadata is not set again.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/drm_common.c             | 44 +++++++++++++++++++++++++++++++++++---
+ video/out/drm_common.h             |  2 ++
+ video/out/opengl/context_drm_egl.c |  8 +++++--
+ 3 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/video/out/drm_common.c b/video/out/drm_common.c
+index ffc5ebf..00d4567 100644
+--- a/video/out/drm_common.c
++++ b/video/out/drm_common.c
+@@ -520,7 +520,8 @@ static void restore_sdr(struct vo_drm_state *drm)
+     if (!atomic_ctx)
+         return;
+ 
+-    vo_drm_set_hdr_metadata(drm->vo, true);
++    if (!vo_drm_set_hdr_metadata(drm->vo, true))
++        return;
+     int ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, DRM_MODE_ATOMIC_ALLOW_MODESET, drm);
+     if (ret)
+         MP_VERBOSE(drm, "Failed to commit atomic request: %s\n", mp_strerror(ret));
+@@ -1355,6 +1356,32 @@ double vo_drm_get_display_fps(struct vo_drm_state *drm)
+     return mode_get_Hz(&drm->mode.mode);
+ }
+ 
++// Whether the connector signals SDR as it is: the default colorimetry and no
++// HDR metadata, or metadata with the SDR EOTF.
++static bool connector_is_sdr(struct vo_drm_state *drm)
++{
++    struct drm_object *connector = drm->atomic_context->connector;
++    if (drm->hdr.committed)
++        return drm->hdr.sdr;
++
++    uint64_t colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
++    drm_object_get_property(connector, "Colorspace", &colorspace);
++    if (colorspace != DRM_MODE_COLORIMETRY_DEFAULT)
++        return false;
++
++    uint64_t blob_id = 0;
++    drm_object_get_property(connector, "HDR_OUTPUT_METADATA", &blob_id);
++    if (!blob_id)
++        return true;
++
++    drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(drm->fd, blob_id);
++    const struct hdr_output_metadata *metadata = blob ? blob->data : NULL;
++    bool sdr = metadata && blob->length >= sizeof(*metadata) &&
++               metadata->hdmi_metadata_type1.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
++    drmModeFreePropertyBlob(blob);
++    return sdr;
++}
++
+ bool vo_drm_set_hdr_metadata(struct vo *vo, bool force_sdr)
+ {
+     struct vo_drm_state *drm = vo->drm;
+@@ -1363,7 +1390,6 @@ bool vo_drm_set_hdr_metadata(struct vo *vo, bool force_sdr)
+         !target_params.w || !target_params.h))
+         return false;
+ 
+-    destroy_hdr_blob(drm);
+     drm->target_params = target_params;
+     drm->supported_colorspace = target_params_supported_by_display(drm);
+     bool use_sdr = !drm->supported_colorspace || force_sdr;
+@@ -1372,6 +1398,18 @@ bool vo_drm_set_hdr_metadata(struct vo *vo, bool force_sdr)
+     struct drm_atomic_context *atomic_ctx = drm->atomic_context;
+     int colorspace = !use_sdr && pl_color_space_is_hdr(&drm->target_params.color) ?
+                      DRM_MODE_COLORIMETRY_BT2020_RGB : DRM_MODE_COLORIMETRY_DEFAULT;
++    int eotf = use_sdr ? HDMI_EOTF_TRADITIONAL_GAMMA_SDR : eotf_map[target_params.color.transfer];
++
++    // Drivers do a full modeset when the HDR metadata change, which blanks
++    // the screen. SDR on a connector that signals SDR needs none.
++    bool sdr = colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
++               eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
++    if (sdr && connector_is_sdr(drm))
++        return false;
++    drm->hdr.committed = true;
++    drm->hdr.sdr = sdr;
++
++    destroy_hdr_blob(drm);
+     drm_object_set_property(atomic_ctx->request, atomic_ctx->connector, "Colorspace", colorspace);
+ 
+     const struct pl_hdr_metadata *hdr = &target_params.color.hdr;
+@@ -1379,7 +1417,7 @@ bool vo_drm_set_hdr_metadata(struct vo *vo, bool force_sdr)
+         .metadata_type = HDMI_STATIC_METADATA_TYPE1,
+         .hdmi_metadata_type1.metadata_type = HDMI_STATIC_METADATA_TYPE1,
+ 
+-        .hdmi_metadata_type1.eotf = use_sdr ? HDMI_EOTF_TRADITIONAL_GAMMA_SDR : eotf_map[target_params.color.transfer],
++        .hdmi_metadata_type1.eotf = eotf,
+ 
+         .hdmi_metadata_type1.display_primaries[0].x = lrintf(hdr->prim.red.x * DRM_PRIM_FACTOR),
+         .hdmi_metadata_type1.display_primaries[0].y = lrintf(hdr->prim.red.y * DRM_PRIM_FACTOR),
+diff --git a/video/out/drm_common.h b/video/out/drm_common.h
+index ad984e9..4123e31 100644
+--- a/video/out/drm_common.h
++++ b/video/out/drm_common.h
+@@ -91,6 +91,8 @@ struct framebuffer {
+ struct drm_hdr {
+     struct hdr_output_metadata metadata;
+     uint32_t blob_id;
++    bool committed;     // colorspace and metadata were set by us
++    bool sdr;           // what was set signals SDR
+ };
+ 
+ struct drm_mode {
+diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
+index fc78f13..1694200 100644
+--- a/video/out/opengl/context_drm_egl.c
++++ b/video/out/opengl/context_drm_egl.c
+@@ -321,13 +321,17 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+     drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_ID", atomic_ctx->crtc->id);
+     drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "ZPOS", 1);
+ 
+-    if (vo_drm_set_hdr_metadata(ctx->vo, false))
++    bool set_hdr = vo_drm_set_hdr_metadata(ctx->vo, false);
++    if (set_hdr)
+         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+ 
+     int ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, flags, drm);
+ 
+-    if (ret)
++    if (ret) {
+         MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(ret));
++        if (set_hdr)
++            drm->hdr.sdr = false; // not known: set it again at the next chance
++    }
+     drm->waiting_for_flip = !ret;
+ 
+     drmModeAtomicFree(atomic_ctx->request);

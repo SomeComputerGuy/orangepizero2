@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 05:02:12 +0000
+Subject: [PATCH] v4l2codecs: jpegdec: Decode the next image while the frame is
+ pushed
+
+handle_frame() queued an image, waited for it and pushed the frame, and
+the next image was queued only when the push had returned: with a sink
+that waits for the presentation time and the page flip in the streaming
+thread, the decoder was idle for that long. Cedrus needs 29.5 ms for a
+3840x2160 image, so a 30 fps stream could not be decoded in real time
+that way (about half of the frames were dropped as late).
+
+Keep the queued image pending and finish it once the next image has
+been queued, so the hardware decodes that one while downstream takes
+the frame. The pending frame is finished on drain, EOS, gap events, new
+caps and after a corrupt image, before the decoder is set up for
+another image size, and dropped on flush and stop. The frame is pushed
+when the next image arrives, one frame duration later; that plus 10 ms
+is reported as latency. A source that delivers images later than its
+caps say shows each frame that much later. Without a frame rate in the
+caps (stills, RTP) the frame is finished at once as before.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/v4l2codecs/gstv4l2codecjpegdec.c | 198 ++++++++++++++++++++-------
+ 1 file changed, 152 insertions(+), 46 deletions(-)
+
+diff --git a/sys/v4l2codecs/gstv4l2codecjpegdec.c b/sys/v4l2codecs/gstv4l2codecjpegdec.c
+index 09a0c9a..d529b8c 100644
+--- a/sys/v4l2codecs/gstv4l2codecjpegdec.c
++++ b/sys/v4l2codecs/gstv4l2codecjpegdec.c
+@@ -128,6 +128,12 @@ struct _GstV4l2CodecJpegDec
+   GstV4l2CodecPool *src_pool;
+   gboolean streaming;
+   gboolean copy_frames;
++
++  /* The image the hardware is decoding; its frame is finished when the next
++   * image has been queued, or when draining. */
++  GstV4l2Request *pending_request;
++  GstVideoCodecFrame *pending_frame;
++  gboolean hold_frames;
+ };
+ 
+ typedef enum
+@@ -341,7 +347,10 @@ gst_v4l2_codec_jpeg_dec_open (GstVideoDecoder * decoder)
+     return FALSE;
+   }
+ 
+-  /* One image in flight: the decode is waited for in handle_frame(). */
++  /* One image is decoded at a time: queueing an image waits for the one
++   * before it, whose frame is then finished while this one decodes. That
++   * wait also frees the OUTPUT buffer of the previous image, so two are
++   * enough. */
+   gst_v4l2_decoder_set_render_delay (self->decoder, 0);
+ 
+   return TRUE;
+@@ -355,6 +364,21 @@ gst_v4l2_codec_jpeg_dec_close (GstVideoDecoder * decoder)
+   return TRUE;
+ }
+ 
++static GstFlowReturn gst_v4l2_codec_jpeg_dec_finish_pending (GstV4l2CodecJpegDec
++    * self);
++
++static void
++gst_v4l2_codec_jpeg_dec_drop_pending (GstV4l2CodecJpegDec * self)
++{
++  GstVideoCodecFrame *frame = self->pending_frame;
++
++  g_clear_pointer (&self->pending_request, gst_v4l2_request_unref);
++  if (frame) {
++    self->pending_frame = NULL;
++    gst_video_decoder_release_frame (GST_VIDEO_DECODER (self), frame);
++  }
++}
++
+ static void
+ gst_v4l2_codec_jpeg_dec_streamoff (GstV4l2CodecJpegDec * self)
+ {
+@@ -363,6 +387,8 @@ gst_v4l2_codec_jpeg_dec_streamoff (GstV4l2CodecJpegDec * self)
+     gst_v4l2_decoder_streamoff (self->decoder, GST_PAD_SRC);
+     self->streaming = FALSE;
+   }
++
++  gst_v4l2_codec_jpeg_dec_drop_pending (self);
+ }
+ 
+ static void
+@@ -416,6 +442,11 @@ gst_v4l2_codec_jpeg_dec_set_format (GstVideoDecoder * decoder,
+ 
+   GST_DEBUG_OBJECT (self, "Input caps %" GST_PTR_FORMAT, state->caps);
+ 
++  /* The pending image belongs to the stream as it was; the frame rate of
++   * the new caps decides whether frames are held and the latency. */
++  gst_v4l2_codec_jpeg_dec_finish_pending (self);
++  gst_pad_mark_reconfigure (GST_VIDEO_DECODER_SRC_PAD (decoder));
++
+   g_clear_pointer (&self->input_state, gst_video_codec_state_unref);
+   self->input_state = gst_video_codec_state_ref (state);
+ 
+@@ -530,6 +561,20 @@ done:
+   gst_v4l2_codec_jpeg_dec_set_colorimetry (self->output_state,
+       &self->vinfo_drm);
+ 
++  /* A frame is pushed when the next image has been queued: one frame
++   * duration later, plus the time to queue that image. */
++  self->hold_frames = self->output_state->info.fps_n > 0 &&
++      self->output_state->info.fps_d > 0;
++  if (self->hold_frames) {
++    GstClockTime latency = gst_util_uint64_scale (GST_SECOND,
++        self->output_state->info.fps_d, self->output_state->info.fps_n) +
++        10 * GST_MSECOND;
++
++    gst_video_decoder_set_latency (decoder, latency, latency);
++  } else {
++    gst_video_decoder_set_latency (decoder, 0, 0);
++  }
++
+   if (GST_VIDEO_DECODER_CLASS (parent_class)->negotiate (decoder)) {
+     if (self->streaming)
+       return TRUE;
+@@ -613,8 +658,8 @@ gst_v4l2_codec_jpeg_dec_decide_allocation (GstVideoDecoder * decoder,
+ 
+   min = MAX (2, min);
+ 
+-  /* One image is decoded at a time; the second OUTPUT buffer lets the next
+-   * image be copied in while the previous one is released. */
++  /* The next image is queued while the hardware decodes the previous one:
++   * two OUTPUT buffers, and a picture buffer more than downstream needs. */
+   self->sink_allocator = gst_v4l2_codec_allocator_new (self->decoder,
+       GST_PAD_SINK, 2);
+   if (!self->sink_allocator) {
+@@ -624,7 +669,7 @@ gst_v4l2_codec_jpeg_dec_decide_allocation (GstVideoDecoder * decoder,
+   }
+ 
+   self->src_allocator = gst_v4l2_codec_allocator_new (self->decoder,
+-      GST_PAD_SRC, min + 2);
++      GST_PAD_SRC, min + 3);
+   if (!self->src_allocator) {
+     GST_ELEMENT_ERROR (self, RESOURCE, NO_SPACE_LEFT,
+         ("Not enough memory to allocate source buffers."), (NULL));
+@@ -696,6 +741,71 @@ fail:
+   return FALSE;
+ }
+ 
++/* Wait for the image in the hardware and push its frame. */
++static GstFlowReturn
++gst_v4l2_codec_jpeg_dec_finish_pending (GstV4l2CodecJpegDec * self)
++{
++  GstVideoDecoder *decoder = GST_VIDEO_DECODER (self);
++  GstV4l2Request *request = self->pending_request;
++  GstVideoCodecFrame *frame = self->pending_frame;
++  GstFlowReturn flow_ret;
++  gint ret;
++
++  if (!request)
++    return GST_FLOW_OK;
++
++  self->pending_request = NULL;
++  self->pending_frame = NULL;
++
++  ret = gst_v4l2_request_set_done (request);
++  if (ret == 0) {
++    GST_ELEMENT_ERROR (self, STREAM, DECODE,
++        ("Decoding frame took too long"), (NULL));
++    goto error;
++  } else if (ret < 0) {
++    GST_ELEMENT_ERROR (self, STREAM, DECODE,
++        ("Decoding request failed: %s", g_strerror (errno)), (NULL));
++    goto error;
++  }
++
++  if (gst_v4l2_request_failed (request)) {
++    GST_ELEMENT_ERROR (self, STREAM, DECODE,
++        ("Failed to decode frame %u", frame->system_frame_number), (NULL));
++    goto error;
++  }
++
++  if (gst_v4l2_request_has_buf_error (request)) {
++    /* The driver refused or could not finish this image (see the kernel
++     * log); a corrupt MJPEG frame should not end the stream. Release the
++     * frame rather than drop it: the base class then posts an error at the
++     * end of a stream of which no image was decoded. */
++    gst_v4l2_request_unref (request);
++    flow_ret = GST_FLOW_OK;
++    GST_VIDEO_DECODER_ERROR (self, 1, STREAM, DECODE,
++        ("Failed to decode frame %u", frame->system_frame_number),
++        ("the driver returned the picture with the error flag"), flow_ret);
++    gst_video_decoder_release_frame (decoder, frame);
++    return flow_ret;
++  }
++
++  gst_v4l2_request_unref (request);
++
++  if (self->copy_frames &&
++      !gst_v4l2_codec_jpeg_dec_copy_output_buffer (self, frame)) {
++    GST_ELEMENT_ERROR (self, RESOURCE, WRITE,
++        ("Could not copy the decoded image."), (NULL));
++    gst_video_decoder_drop_frame (decoder, frame);
++    return GST_FLOW_ERROR;
++  }
++
++  return gst_video_decoder_finish_frame (decoder, frame);
++
++error:
++  gst_v4l2_request_unref (request);
++  gst_video_decoder_drop_frame (decoder, frame);
++  return GST_FLOW_ERROR;
++}
++
+ static GstFlowReturn
+ gst_v4l2_codec_jpeg_dec_handle_frame (GstVideoDecoder * decoder,
+     GstVideoCodecFrame * frame)
+@@ -710,7 +820,6 @@ gst_v4l2_codec_jpeg_dec_handle_frame (GstVideoDecoder * decoder,
+   GstV4l2CodecJpegCheck check;
+   const gchar *reason;
+   gsize size;
+-  gint ret;
+ 
+   if (!gst_buffer_map (frame->input_buffer, &in_map, GST_MAP_READ)) {
+     GST_ELEMENT_ERROR (self, RESOURCE, READ,
+@@ -739,7 +848,10 @@ gst_v4l2_codec_jpeg_dec_handle_frame (GstVideoDecoder * decoder,
+     GST_VIDEO_DECODER_ERROR (self, 1, STREAM, DECODE,
+         ("Corrupt JPEG image"), ("%s", reason), flow_ret);
+     gst_video_decoder_release_frame (decoder, frame);
+-    return flow_ret;
++    if (flow_ret != GST_FLOW_OK)
++      return flow_ret;
++    /* No image follows the pending one in this call. */
++    return gst_v4l2_codec_jpeg_dec_finish_pending (self);
+   }
+ 
+   if (!self->streaming || info.width != (guint) self->width ||
+@@ -749,6 +861,14 @@ gst_v4l2_codec_jpeg_dec_handle_frame (GstVideoDecoder * decoder,
+     gboolean resized = info.width != (guint) self->width ||
+         info.height != (guint) self->height;
+ 
++    /* The image in the hardware belongs to the current buffers. */
++    flow_ret = gst_v4l2_codec_jpeg_dec_finish_pending (self);
++    if (flow_ret != GST_FLOW_OK) {
++      gst_buffer_unmap (frame->input_buffer, &in_map);
++      gst_video_decoder_release_frame (decoder, frame);
++      return flow_ret;
++    }
++
+     gst_v4l2_codec_jpeg_dec_streamoff (self);
+     self->width = info.width;
+     self->height = info.height;
+@@ -832,48 +952,18 @@ gst_v4l2_codec_jpeg_dec_handle_frame (GstVideoDecoder * decoder,
+     goto error;
+   }
+ 
+-  ret = gst_v4l2_request_set_done (request);
+-  if (ret == 0) {
+-    GST_ELEMENT_ERROR (self, STREAM, DECODE,
+-        ("Decoding frame took too long"), (NULL));
+-    goto error;
+-  } else if (ret < 0) {
+-    GST_ELEMENT_ERROR (self, STREAM, DECODE,
+-        ("Decoding request failed: %s", g_strerror (errno)), (NULL));
+-    goto error;
+-  }
+-
+-  if (gst_v4l2_request_failed (request)) {
+-    GST_ELEMENT_ERROR (self, STREAM, DECODE,
+-        ("Failed to decode frame %u", frame->system_frame_number), (NULL));
+-    goto error;
+-  }
+-
+-  if (gst_v4l2_request_has_buf_error (request)) {
+-    /* The driver refused or could not finish this image (see the kernel
+-     * log); a corrupt MJPEG frame should not end the stream. Release the
+-     * frame rather than drop it, as above: the base class then posts an
+-     * error at the end of a stream of which no image was decoded. */
+-    gst_v4l2_request_unref (request);
+-    flow_ret = GST_FLOW_OK;
+-    GST_VIDEO_DECODER_ERROR (self, 1, STREAM, DECODE,
+-        ("Failed to decode frame %u", frame->system_frame_number),
+-        ("the driver returned the picture with the error flag"), flow_ret);
+-    gst_video_decoder_release_frame (decoder, frame);
+-    return flow_ret;
+-  }
++  /* Finish the previous image now that the hardware has this one to go on
++   * with: it decodes while downstream takes the previous frame. */
++  flow_ret = gst_v4l2_codec_jpeg_dec_finish_pending (self);
++  self->pending_request = request;
++  self->pending_frame = frame;
+ 
+-  gst_v4l2_request_unref (request);
++  /* Without a frame rate (stills, RTP) nothing says when the next image
++   * comes, and no latency was reported for the wait: finish this one too. */
++  if (flow_ret == GST_FLOW_OK && !self->hold_frames)
++    flow_ret = gst_v4l2_codec_jpeg_dec_finish_pending (self);
+ 
+-  if (self->copy_frames &&
+-      !gst_v4l2_codec_jpeg_dec_copy_output_buffer (self, frame)) {
+-    GST_ELEMENT_ERROR (self, RESOURCE, WRITE,
+-        ("Could not copy the decoded image."), (NULL));
+-    gst_video_decoder_drop_frame (decoder, frame);
+-    return GST_FLOW_ERROR;
+-  }
+-
+-  return gst_video_decoder_finish_frame (decoder, frame);
++  return flow_ret;
+ 
+ error:
+   if (request)
+@@ -882,6 +972,13 @@ error:
+   return GST_FLOW_ERROR;
+ }
+ 
++static GstFlowReturn
++gst_v4l2_codec_jpeg_dec_drain (GstVideoDecoder * decoder)
++{
++  return gst_v4l2_codec_jpeg_dec_finish_pending (GST_V4L2_CODEC_JPEG_DEC
++      (decoder));
++}
++
+ static void
+ gst_v4l2_codec_jpeg_dec_set_flushing (GstV4l2CodecJpegDec * self,
+     gboolean flushing)
+@@ -900,6 +997,7 @@ gst_v4l2_codec_jpeg_dec_flush (GstVideoDecoder * decoder)
+   GST_DEBUG_OBJECT (self, "Flushing decoder state.");
+ 
+   gst_v4l2_decoder_flush (self->decoder);
++  gst_v4l2_codec_jpeg_dec_drop_pending (self);
+   gst_v4l2_codec_jpeg_dec_set_flushing (self, FALSE);
+ 
+   return TRUE;
+@@ -916,6 +1014,12 @@ gst_v4l2_codec_jpeg_dec_sink_event (GstVideoDecoder * decoder,
+       GST_DEBUG_OBJECT (self, "flush start");
+       gst_v4l2_codec_jpeg_dec_set_flushing (self, TRUE);
+       break;
++    case GST_EVENT_GAP:
++      /* The base class keeps a gap back while a frame is pending. */
++      GST_VIDEO_DECODER_STREAM_LOCK (decoder);
++      gst_v4l2_codec_jpeg_dec_finish_pending (self);
++      GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
++      break;
+     default:
+       break;
+   }
+@@ -1016,6 +1120,8 @@ gst_v4l2_codec_jpeg_dec_class_init (GstV4l2CodecJpegDecClass * klass,
+   decoder_class->decide_allocation =
+       GST_DEBUG_FUNCPTR (gst_v4l2_codec_jpeg_dec_decide_allocation);
+   decoder_class->flush = GST_DEBUG_FUNCPTR (gst_v4l2_codec_jpeg_dec_flush);
++  decoder_class->drain = GST_DEBUG_FUNCPTR (gst_v4l2_codec_jpeg_dec_drain);
++  decoder_class->finish = GST_DEBUG_FUNCPTR (gst_v4l2_codec_jpeg_dec_drain);
+   decoder_class->sink_event =
+       GST_DEBUG_FUNCPTR (gst_v4l2_codec_jpeg_dec_sink_event);
+   decoder_class->handle_frame =

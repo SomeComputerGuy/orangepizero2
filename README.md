@@ -71,8 +71,9 @@ H616 UART series. Our patches sit on top of theirs.
 
 Mainline gained basic H616 video engine support in the Linux 7.4 development cycle. This build adds decoding of the
 formats below; the output matches the reference decoders. Real-time playback is not there yet above 1080p: 4K plays
-at full rate only for 10-bit VP9 in GStreamer. Every other 4K stream drops frames or plays too slowly, because the
-video engine takes too long per 4K picture (being worked on).
+at full rate only for 10-bit VP9 in GStreamer. Every other 4K stream drops frames or plays too slowly: the video engine alone
+is fast enough (measured with HDMI off), but a 4K60 picture on the screen takes so much of the memory bandwidth
+that each 4K picture takes 50-65 % longer to decode (being worked on).
 
 - VP9 profile 0 and profile 2 (10-bit) up to 4K, including resolution changes inside a stream.
 - H.265 Main and Main10 up to 4K, and H.265 up to 6144x3456 (decoded at about 30 fps without a display); 6K 10-bit
@@ -323,11 +324,17 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   audio play with 0 drops.
   4K still fails in every row: the video engine needs about 40 ms per H.264 4K picture and 19-36 ms per H.265 4K
   picture, against 33 ms for 30 fps and 17 ms for 60 fps.
+- 2026-11-29, cause of the slow 4K decoding: with HDMI off the video engine meets the datasheet (H.264 4K about
+  29 ms, H.265 4K about 14 ms per picture); a 4K60 desktop on the screen makes it 50-65 % slower. Decoding to the
+  compressed (AFBC) format for H.264 too (new, exact against the uncompressed output) cuts the time under a 4K
+  screen from 44.7 to 37.8 ms per H.264 4K picture and from 21-25 to 11-16 ms for H.265 and VP9: still too slow for
+  H.264 4K30 and H.265 4K60. Not in the image yet; playback on the TV not tested yet.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.
 - The display engine behind the IOMMU: no IOMMU faults over console use, a 1080p60 mode change, 4K HEVC decoding
-  (frames match the reference) and 4K HEVC playback on the TV.
+  (frames match the reference) and 4K HEVC playback on the TV. Open: 2 IOMMU faults seen once during 1080p60 H.264
+  playback in mpv with GPU output (2026-11-28, being reproduced).
 - Watchdog resets with the fixed TF-A on the SD card: 18 of 18 clean resets (the old firmware panicked in 13 of
   13); the SD card now carries the fixed bootloader.
 - DRAM training after a hot reboot: the write-leveling failures come from the watchdog (warm) reset, not from

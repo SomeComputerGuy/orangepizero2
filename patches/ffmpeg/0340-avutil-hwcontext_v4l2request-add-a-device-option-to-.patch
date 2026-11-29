@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 02:24:02 +0000
+Subject: [PATCH] avutil/hwcontext_v4l2request: add a device option to prefer
+ AFBC frames
+
+A decoder may list AFBC compressed CAPTURE formats behind its linear
+ones (Cedrus does for H.264, H.265 and VP9). They take less memory
+bandwidth to write and to scan out, but only a consumer that passes the
+DRM PRIME frame on to a display plane with the AFBC modifier can use
+them, so the linear default has to stay.
+
+Add the device option afbc: with afbc=1 the first AFBC format of the
+right bit depth that the decoder lists is used, and the default
+selection when there is none.
+
+  ffmpeg -init_hw_device v4l2request=dec,afbc=1 -hwaccel v4l2request \
+         -hwaccel_device dec -hwaccel_output_format drm_prime ...
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ libavutil/hwcontext_v4l2request.c | 44 +++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/libavutil/hwcontext_v4l2request.c b/libavutil/hwcontext_v4l2request.c
+index c4c43d0a09..47f7fcb4c5 100644
+--- a/libavutil/hwcontext_v4l2request.c
++++ b/libavutil/hwcontext_v4l2request.c
+@@ -20,6 +20,7 @@
+ 
+ #include <fcntl.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <linux/dma-buf.h>
+ #include <linux/media.h>
+ #include <sys/ioctl.h>
+@@ -30,6 +31,7 @@
+ #include <libudev.h>
+ 
+ #include "avassert.h"
++#include "dict.h"
+ #include "hwcontext_drm.h"
+ #include "hwcontext_internal.h"
+ #include "hwcontext_v4l2request_internal.h"
+@@ -59,6 +61,7 @@ typedef struct V4L2RequestVideoDecoder {
+ typedef struct V4L2RequestDeviceContext {
+     V4L2RequestVideoDecoder *decoders;
+     int nb_decoders;
++    int prefer_afbc;
+ } V4L2RequestDeviceContext;
+ 
+ typedef struct V4L2RequestFramesContext {
+@@ -251,9 +254,11 @@ static int v4l2request_device_create(AVHWDeviceContext *hwdev, const char *devic
+                                      AVDictionary *opts, int flags)
+ {
+     V4L2RequestDeviceContext *hwctx = hwdev->hwctx;
++    const AVDictionaryEntry *afbc = av_dict_get(opts, "afbc", NULL, 0);
+ 
+     hwctx->decoders = NULL;
+     hwctx->nb_decoders = 0;
++    hwctx->prefer_afbc = afbc && atoi(afbc->value);
+ 
+     // TODO: enumerate V4L2 Request API capable video decoders
+     //       and fill hwctx->decoders and hwctx->nb_decoders,
+@@ -441,10 +446,42 @@ static int v4l2request_set_capture_format(AVHWFramesContext *hwfc,
+     return ret;
+ }
+ 
++/*
++ * Device option "afbc": use an AFBC compressed CAPTURE format when the decoder
++ * lists one for the stream. Such frames can only be passed on as DRM PRIME
++ * (to a display plane that takes the modifier); they cannot be downloaded.
++ */
++static int v4l2request_select_afbc_format(AVHWFramesContext *hwfc)
++{
++    AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
++    AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
++    enum v4l2_buf_type type = fctxi->capture.format.type;
++    struct v4l2_fmtdesc fmtdesc = {
++        .index = 0,
++        .type = type,
++    };
++
++    while (ioctl(fctxi->video_fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
++        for (int i = 0; i < FF_ARRAY_ELEMS(v4l2request_capture_pixelformats); i++) {
++            if (fmtdesc.pixelformat == v4l2request_capture_pixelformats[i].pixelformat &&
++                (v4l2request_capture_pixelformats[i].format_modifier >> 56) ==
++                DRM_FORMAT_MOD_VENDOR_ARM &&
++                (fctx->bit_depth == v4l2request_capture_pixelformats[i].bit_depth ||
++                 !fctx->bit_depth))
++                return v4l2request_set_capture_format(hwfc, type, fmtdesc.pixelformat);
++        }
++
++        fmtdesc.index++;
++    }
++
++    return AVERROR(ENOENT);
++}
++
+ static int v4l2request_select_capture_format(AVHWFramesContext *hwfc)
+ {
+     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
+     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
++    V4L2RequestDeviceContext *devctx = hwfc->device_ctx->hwctx;
+     enum v4l2_buf_type type = fctxi->capture.format.type;
+     uint32_t pixelformat, fallback = 0;
+     struct v4l2_format format = {
+@@ -455,6 +492,9 @@ static int v4l2request_select_capture_format(AVHWFramesContext *hwfc)
+         .type = type,
+     };
+ 
++    if (devctx->prefer_afbc && v4l2request_select_afbc_format(hwfc) >= 0)
++        return 0;
++
+     // Get the driver preferred (or default) format
+     if (ioctl(fctxi->video_fd, VIDIOC_G_FMT, &format) < 0)
+         return AVERROR(errno);
+@@ -1623,6 +1663,10 @@ static int v4l2request_transfer_data_from(AVHWFramesContext *hwfc,
+     if (dst->width > hwfc->width || dst->height > hwfc->height)
+         return AVERROR(EINVAL);
+ 
++    // Compressed frames have no pixels to copy
++    if ((desc->objects[0].format_modifier >> 56) == DRM_FORMAT_MOD_VENDOR_ARM)
++        return AVERROR(ENOSYS);
++
+ #if defined(DRM_FORMAT_NV15)
+     if (drm_format == DRM_FORMAT_NV15) {
+         if (dst->format != AV_PIX_FMT_P010 && dst->format != AV_PIX_FMT_YUV420P10)
+-- 
+2.55.0
+

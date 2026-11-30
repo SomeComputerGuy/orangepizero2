@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 09:02:23 +0000
+Subject: [PATCH 09/13] hwdec_drmprime_overlay: show only the drawn part of the
+ draw plane
+
+In overlay mode the draw plane lies above the video plane with a surface
+as large as the screen. It is empty most of the time, yet the display
+engine reads all of it for every refresh: 2 GB/s at 3840x2160 and 60 Hz,
+more than the video plane, on a memory bus the decoder shares.
+
+Let the renderer tell the overlay hwdec which part of the target the OSD
+covers, and set the source and destination rectangle of the draw plane
+to that part (nothing while there is no OSD). The rest of the target is
+transparent or black, as is the screen without the plane. The plane is
+shown whole again when the overlay is cleared, when the area is not
+known (a background colour, a 3D mode, a render error), or when the
+driver refuses a test commit with a partial plane.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/gpu/hwdec.h                    |   4 +
+ video/out/gpu/osd.c                      |  25 +++++
+ video/out/gpu/osd.h                      |   1 +
+ video/out/gpu/video.c                    |  16 +++
+ video/out/hwdec/hwdec_drmprime_overlay.c | 120 +++++++++++++++++++++++
+ 5 files changed, 166 insertions(+)
+
+diff --git a/video/out/gpu/hwdec.h b/video/out/gpu/hwdec.h
+index 83222ec..545baef 100644
+--- a/video/out/gpu/hwdec.h
++++ b/video/out/gpu/hwdec.h
+@@ -129,6 +129,10 @@ struct ra_hwdec_driver {
+     // hw_image==src==dst==NULL is passed to clear the overlay.
+     int (*overlay_frame)(struct ra_hwdec *hw, struct mp_image *hw_image,
+                          struct mp_rect *src, struct mp_rect *dst, bool newframe);
++    // Optional. Called after a frame was rendered around the overlay. Outside
++    // of drawn (in target pixels), the target holds the overlay's colorkey or
++    // black. drawn is NULL if that area is not known.
++    void (*overlay_drawn)(struct ra_hwdec *hw, const struct mp_rect *drawn);
+ };
+ 
+ extern const struct ra_hwdec_driver *const ra_hwdec_drivers[];
+diff --git a/video/out/gpu/osd.c b/video/out/gpu/osd.c
+index 54861ef..5bff4bc 100644
+--- a/video/out/gpu/osd.c
++++ b/video/out/gpu/osd.c
+@@ -347,6 +347,31 @@ void mpgl_osd_generate(struct mpgl_osd *ctx, struct mp_osd_res res, double pts,
+     }
+ }
+ 
++// The area of the OSD resolution that the parts of the last
++// mpgl_osd_generate() call cover (empty if there are none). Returns false if
++// they are drawn elsewhere as well.
++bool mpgl_osd_get_bounds(struct mpgl_osd *ctx, struct mp_rect *rc)
++{
++    int div[2];
++    get_3d_side_by_side(ctx->stereo_mode, div);
++    if (div[0] != 1 || div[1] != 1)
++        return false;
++
++    *rc = (struct mp_rect){0};
++    for (int n = 0; n < MAX_OSD_PARTS; n++) {
++        struct mpgl_osd_part *part = ctx->parts[n];
++        for (int i = 0; i < part->num_subparts; i++) {
++            struct sub_bitmap *b = &part->subparts[i];
++            struct mp_rect brc = {b->x, b->y, b->x + b->dw, b->y + b->dh};
++            if (rc->x1 > rc->x0 && rc->y1 > rc->y0)
++                mp_rect_union(rc, &brc);
++            else
++                *rc = brc;
++        }
++    }
++    return true;
++}
++
+ // See osd_resize() for remarks. This function is an optional optimization too.
+ void mpgl_osd_resize(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode)
+ {
+diff --git a/video/out/gpu/osd.h b/video/out/gpu/osd.h
+index 1b05e25..8cca0a9 100644
+--- a/video/out/gpu/osd.h
++++ b/video/out/gpu/osd.h
+@@ -21,5 +21,6 @@ void mpgl_osd_draw_finish(struct mpgl_osd *ctx, int index,
+                           struct gl_shader_cache *sc, const struct ra_fbo *fbo);
+ bool mpgl_osd_check_change(struct mpgl_osd *ctx, struct mp_osd_res *res,
+                            double pts);
++bool mpgl_osd_get_bounds(struct mpgl_osd *ctx, struct mp_rect *rc);
+ 
+ #endif
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index c0a1be8..41ad619 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -271,6 +271,7 @@ struct gl_video {
+     struct ra_hwdec_ctx hwdec_ctx;
+     struct ra_hwdec_mapper *hwdec_mapper;
+     struct ra_hwdec *hwdec_overlay;
++    bool screenshot_active; // the target of gl_video_render_frame() is not the screen
+     bool hwdec_active;
+ 
+     bool dsi_warned;
+@@ -3515,6 +3516,10 @@ done:
+ 
+     debug_check_gl(p, "after video rendering");
+ 
++    // Overlay mode: the OSD is all there is on the target, on black
++    struct mp_rect drawn = {0};
++    bool drawn_known = p->hwdec_overlay && !(c.r | c.g | c.b);
++
+     if (p->osd && (flags & (RENDER_FRAME_SUBS | RENDER_FRAME_OSD))) {
+         // If we haven't actually drawn anything so far, then we technically
+         // need to consider this the start of a new pass. Let's call it a
+@@ -3530,6 +3535,7 @@ done:
+ 
+         pass_draw_osd(p, osd_flags, flags, p->osd_pts, p->osd_rect, fbo, true);
+         debug_check_gl(p, "after OSD rendering");
++        drawn_known = drawn_known && mpgl_osd_get_bounds(p->osd, &drawn);
+     }
+ 
+     p->broken_frame |= gl_sc_error_state(p->sc);
+@@ -3538,6 +3544,14 @@ done:
+         // error has occurred
+         float color[4] = {0.0, 0.05, 0.5, 1.0};
+         p->ra->fns->clear(p->ra, fbo->tex, color, &target_rc);
++        drawn_known = false;
++    }
++
++    if (p->hwdec_overlay && p->hwdec_overlay->driver->overlay_drawn &&
++        !p->screenshot_active)
++    {
++        p->hwdec_overlay->driver->overlay_drawn(p->hwdec_overlay,
++                                                drawn_known ? &drawn : NULL);
+     }
+ 
+     p->frames_rendered++;
+@@ -3628,7 +3642,9 @@ void gl_video_screenshot(struct gl_video *p, struct vo_frame *frame,
+         flags |= RENDER_FRAME_OSD;
+     if (args->scaled)
+         flags |= RENDER_SCREEN_COLOR;
++    p->screenshot_active = true;
+     gl_video_render_frame(p, nframe, &(struct ra_fbo){target}, flags);
++    p->screenshot_active = false;
+ 
+     res = mp_image_alloc(mpfmt, params.w, params.h);
+     if (!res)
+diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
+index bfa7dfc..d970d05 100644
+--- a/video/out/hwdec/hwdec_drmprime_overlay.c
++++ b/video/out/hwdec/hwdec_drmprime_overlay.c
+@@ -31,11 +31,13 @@
+ #include "video/hwdec.h"
+ #include "common/msg.h"
+ #include "options/m_config.h"
++#include "options/options.h"
+ #include "mpv/render_gl.h"
+ #include "video/out/drm_atomic.h"
+ #include "video/out/drm_common.h"
+ #include "video/out/drm_prime.h"
+ #include "video/out/gpu/hwdec.h"
++#include "video/out/vo.h"
+ #include "video/mp_image.h"
+ 
+ extern const struct m_sub_options drm_conf;
+@@ -66,8 +68,111 @@ struct priv {
+     uint32_t kept_handles[MAX_KEPT_HANDLES];
+     int num_kept_handles;
+     void *kept_pool; // the pool's AVHWFramesContext, as an identity only
++
++    // The part of its surface the draw plane shows while a frame is on the
++    // video plane (all of it otherwise)
++    bool draw_rc_set;
++    struct mp_rect drawn_before[2]; // of the frames that may still be flipped
++    bool draw_rc_usable; // the driver takes a draw plane smaller than the screen
+ };
+ 
++static drmModeAtomicReq *get_request(struct ra_hwdec *hw)
++{
++    struct mpv_opengl_drm_params_v2 *drm_params =
++        ra_get_native_resource(hw->ra_ctx->ra, "drm_params_v2");
++    if (!drm_params || !drm_params->atomic_request_ptr)
++        return NULL;
++    return *drm_params->atomic_request_ptr;
++}
++
++static void set_draw_plane_rect(struct ra_hwdec *hw, drmModeAtomicReq *request,
++                                struct mp_rect rc)
++{
++    struct priv *p = hw->priv;
++    struct drm_object *plane = p->ctx->draw_plane;
++    struct mpv_opengl_drm_draw_surface_size *size =
++        ra_get_native_resource(hw->ra_ctx->ra, "drm_draw_surface_size");
++    int x0 = rc.x0 * (int64_t)p->display_w / size->width;
++    int y0 = rc.y0 * (int64_t)p->display_h / size->height;
++    int x1 = (rc.x1 * (int64_t)p->display_w + size->width - 1) / size->width;
++    int y1 = (rc.y1 * (int64_t)p->display_h + size->height - 1) / size->height;
++
++    drm_object_set_property(request, plane, "SRC_X",  rc.x0 << 16);
++    drm_object_set_property(request, plane, "SRC_Y",  rc.y0 << 16);
++    drm_object_set_property(request, plane, "SRC_W",  mp_rect_w(rc) << 16);
++    drm_object_set_property(request, plane, "SRC_H",  mp_rect_h(rc) << 16);
++    drm_object_set_property(request, plane, "CRTC_X", x0);
++    drm_object_set_property(request, plane, "CRTC_Y", y0);
++    drm_object_set_property(request, plane, "CRTC_W", x1 - x0);
++    drm_object_set_property(request, plane, "CRTC_H", y1 - y0);
++}
++
++static bool test_draw_plane_rect(struct ra_hwdec *hw, struct mp_rect rc)
++{
++    struct priv *p = hw->priv;
++    drmModeAtomicReq *request = drmModeAtomicAlloc();
++    if (!request)
++        return false;
++    set_draw_plane_rect(hw, request, rc);
++    int ret = drmModeAtomicCommit(p->ctx->fd, request,
++                                  DRM_MODE_ATOMIC_TEST_ONLY, NULL);
++    drmModeAtomicFree(request);
++    return !ret;
++}
++
++static void overlay_drawn(struct ra_hwdec *hw, const struct mp_rect *drawn)
++{
++    struct priv *p = hw->priv;
++
++    // Only the VO's own draw surface holds nothing but the OSD
++    if (!hw->ra_ctx->vo || !p->ctx || !p->ctx->draw_plane || !p->draw_rc_usable ||
++        !p->display_w || !p->display_h)
++        return;
++
++    drmModeAtomicReq *request = get_request(hw);
++    struct mpv_opengl_drm_draw_surface_size *size =
++        ra_get_native_resource(hw->ra_ctx->ra, "drm_draw_surface_size");
++    if (!request || !size)
++        return;
++
++    struct mp_rect full = {0, 0, size->width, size->height};
++    struct mp_rect rc = full;
++    // drawn_before covers the frames a swapchain of this depth may still flip
++    bool history = hw->ra_ctx->vo->opts->swapchain_depth <=
++                   (int)MP_ARRAY_SIZE(p->drawn_before) + 1;
++    if (drawn && p->current_frame.image && history) {
++        // The flip may show an older frame of the swapchain
++        rc = *drawn;
++        for (int n = 0; n < MP_ARRAY_SIZE(p->drawn_before); n++) {
++            if (mp_rect_w(p->drawn_before[n]) > 0 && mp_rect_h(p->drawn_before[n]) > 0) {
++                if (mp_rect_w(rc) > 0 && mp_rect_h(rc) > 0)
++                    mp_rect_union(&rc, &p->drawn_before[n]);
++                else
++                    rc = p->drawn_before[n];
++            }
++        }
++        p->drawn_before[1] = p->drawn_before[0];
++        p->drawn_before[0] = *drawn;
++        if (!mp_rect_intersection(&rc, &full)) {
++            rc = (struct mp_rect){0};
++        } else {
++            rc.x0 = MP_ALIGN_DOWN(rc.x0, 2);
++            rc.y0 = MP_ALIGN_DOWN(rc.y0, 2);
++            rc.x1 = MPMIN(MP_ALIGN_UP(rc.x1, 2), full.x1);
++            rc.y1 = MPMIN(MP_ALIGN_UP(rc.y1, 2), full.y1);
++        }
++    } else {
++        p->drawn_before[0] = p->drawn_before[1] = full;
++    }
++
++    // Sent with every frame once in use: a flip that fails loses its request.
++    if (!p->draw_rc_set && mp_rect_equals(&rc, &full))
++        return;
++
++    set_draw_plane_rect(hw, request, rc);
++    p->draw_rc_set = true;
++}
++
+ static void drop_kept_handles(struct priv *p, int num)
+ {
+     for (int n = 0; n < num; n++) {
+@@ -274,6 +379,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+     }
+ 
+     set_current_frame(hw, &next_frame);
++    if (!hw_image)
++        overlay_drawn(hw, NULL);
+     return 0;
+ 
+  fail:
+@@ -351,6 +458,17 @@ static int pre_init(struct ra_hwdec *hw)
+ 
+     disable_video_plane(hw);
+ 
++    // Tested here and not at the first frame: a test commit takes time
++    struct mpv_opengl_drm_draw_surface_size *size =
++        ra_get_native_resource(hw->ra_ctx->ra, "drm_draw_surface_size");
++    if (p->ctx->draw_plane && size && p->display_w && p->display_h) {
++        struct mp_rect part = {0, 0, MPMIN(16, size->width), MPMIN(16, size->height)};
++        p->draw_rc_usable = test_draw_plane_rect(hw, (struct mp_rect){0}) &&
++                            test_draw_plane_rect(hw, part);
++        MP_VERBOSE(hw, "The draw plane %s show a part of its surface.\n",
++                   p->draw_rc_usable ? "can" : "cannot");
++    }
++
+     return 0;
+ }
+ 
+@@ -480,6 +598,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
+     .device_type = AV_HWDEVICE_TYPE_DRM,
+     .init = init_drmprime,
+     .overlay_frame = overlay_frame,
++    .overlay_drawn = overlay_drawn,
+     .uninit = uninit,
+ };
+ 
+@@ -491,6 +610,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
+     .device_type = AV_HWDEVICE_TYPE_V4L2REQUEST,
+     .init = init_v4l2request,
+     .overlay_frame = overlay_frame,
++    .overlay_drawn = overlay_drawn,
+     .uninit = uninit,
+ };
+ #endif

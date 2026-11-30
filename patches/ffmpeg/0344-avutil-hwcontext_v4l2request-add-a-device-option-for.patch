@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 08:27:17 +0000
+Subject: [PATCH] avutil/hwcontext_v4l2request: add a device option for cached
+ frame memory
+
+The CAPTURE buffers of a V4L2 decoder are coherent DMA memory by
+default, which is mapped uncached on ARM. Downloading or mapping a
+frame then reads uncached memory, which is several times slower than
+a copy from cached memory.
+
+Add the device option cached=1 for consumers that read the frames:
+when the driver allows cache hints, the CAPTURE buffers are created
+with V4L2_MEMORY_FLAG_NON_COHERENT. The kernel then syncs the CPU cache
+each time a buffer is queued and done, so a download reads what the
+decoder wrote.
+
+It stays an option because that sync costs time for each frame, which
+consumers that hand the frames to a display or a GPU do not need. It is
+ignored together with afbc=1: AFBC frames cannot be read.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ libavutil/hwcontext_v4l2request.c          | 48 +++++++++++++++++++++-
+ libavutil/hwcontext_v4l2request_internal.h |  5 +++
+ 2 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/libavutil/hwcontext_v4l2request.c b/libavutil/hwcontext_v4l2request.c
+index 47f7fcb4c5..2393b78aea 100644
+--- a/libavutil/hwcontext_v4l2request.c
++++ b/libavutil/hwcontext_v4l2request.c
+@@ -62,6 +62,7 @@ typedef struct V4L2RequestDeviceContext {
+     V4L2RequestVideoDecoder *decoders;
+     int nb_decoders;
+     int prefer_afbc;
++    int cached;
+ } V4L2RequestDeviceContext;
+ 
+ typedef struct V4L2RequestFramesContext {
+@@ -255,10 +256,12 @@ static int v4l2request_device_create(AVHWDeviceContext *hwdev, const char *devic
+ {
+     V4L2RequestDeviceContext *hwctx = hwdev->hwctx;
+     const AVDictionaryEntry *afbc = av_dict_get(opts, "afbc", NULL, 0);
++    const AVDictionaryEntry *cached = av_dict_get(opts, "cached", NULL, 0);
+ 
+     hwctx->decoders = NULL;
+     hwctx->nb_decoders = 0;
+     hwctx->prefer_afbc = afbc && atoi(afbc->value);
++    hwctx->cached = cached && atoi(cached->value);
+ 
+     // TODO: enumerate V4L2 Request API capable video decoders
+     //       and fill hwctx->decoders and hwctx->nb_decoders,
+@@ -615,6 +618,7 @@ static int v4l2request_probe_video_device(AVHWFramesContext *hwfc,
+ {
+     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
+     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
++    V4L2RequestDeviceContext *devctx = hwfc->device_ctx->hwctx;
+     struct v4l2_capability capability;
+     struct v4l2_create_buffers buffers;
+     unsigned int capabilities;
+@@ -757,6 +761,23 @@ static int v4l2request_probe_video_device(AVHWFramesContext *hwfc,
+     }
+     fctxi->capture.capabilities = buffers.capabilities;
+ 
++    /*
++     * Frames that are read by the CPU: ask for cached buffer memory, reads
++     * of the default (uncached) mapping are several times slower. The
++     * kernel then syncs the CPU cache each time a buffer is queued and done.
++     * AFBC frames cannot be read.
++     */
++    fctxi->capture.memory_flags = 0;
++#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
++    if (devctx->cached && !devctx->prefer_afbc &&
++        (buffers.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS))
++        fctxi->capture.memory_flags = V4L2_MEMORY_FLAG_NON_COHERENT;
++#endif
++    if (devctx->cached && !devctx->prefer_afbc)
++        av_log(hwfc, AV_LOG_VERBOSE, fctxi->capture.memory_flags ?
++               "Using cached CAPTURE buffers of %s\n" :
++               "%s has no cached CAPTURE buffers\n", path);
++
+     // Get format details for CAPTURE buffers
+     if (ioctl(fctxi->video_fd, VIDIOC_G_FMT, &fctxi->capture.format) < 0) {
+         ret = AVERROR(errno);
+@@ -1049,6 +1070,7 @@ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
+     V4L2RequestBuffer *buf;
+     uint8_t num_planes;
+     AVBufferRef *ref;
++    int ret;
+ 
+     num_planes = V4L2_TYPE_IS_MULTIPLANAR(format->type) ?
+                  format->fmt.pix_mp.num_planes : 0;
+@@ -1065,6 +1087,11 @@ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
+         return NULL;
+     }
+ 
++#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
++    if (format->type == fctxi->capture.format.type)
++        buffers.flags = fctxi->capture.memory_flags;
++#endif
++
+     buf->generation = hwctx->capture_generation;
+     buffer = &buf->buffer;
+     buffer->type = format->type;
+@@ -1075,7 +1102,26 @@ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
+     }
+ 
+     // Create the buffer
+-    if (ioctl(fctxi->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
++    ret = ioctl(fctxi->video_fd, VIDIOC_CREATE_BUFS, &buffers);
++#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
++    if (ret < 0 && buffers.flags) {
++        // No cached memory after all: use the default, unless the queue
++        // already has cached buffers (index = number of buffers)
++        int err = errno;
++        struct v4l2_create_buffers query = {
++            .memory = V4L2_MEMORY_MMAP,
++            .format.type = format->type,
++        };
++        if (!ioctl(fctxi->video_fd, VIDIOC_CREATE_BUFS, &query) && !query.index) {
++            fctxi->capture.memory_flags = 0;
++            buffers.flags = 0;
++            ret = ioctl(fctxi->video_fd, VIDIOC_CREATE_BUFS, &buffers);
++        } else {
++            errno = err;
++        }
++    }
++#endif
++    if (ret < 0) {
+         av_log(hwfc, AV_LOG_ERROR, "Failed to create buffer of type %d: %s (%d)\n",
+                buffer->type, strerror(errno), errno);
+         goto fail;
+diff --git a/libavutil/hwcontext_v4l2request_internal.h b/libavutil/hwcontext_v4l2request_internal.h
+index 273a5dd250..c164c33fa3 100644
+--- a/libavutil/hwcontext_v4l2request_internal.h
++++ b/libavutil/hwcontext_v4l2request_internal.h
+@@ -56,6 +56,11 @@ struct AVV4L2RequestFramesContextInternal {
+          */
+         uint32_t capabilities;
+ 
++        /**
++         * V4L2 memory flags (V4L2_MEMORY_FLAG_*) the buffers are created with.
++         */
++        uint32_t memory_flags;
++
+         /**
+         * Buffer pool of allocated V4L2 buffers.
+         *
+-- 
+2.55.0
+

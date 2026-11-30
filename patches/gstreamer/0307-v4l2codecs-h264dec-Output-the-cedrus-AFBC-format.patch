@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 19:26:01 +0000
+Subject: [PATCH 307/309] v4l2codecs: h264dec: Output the cedrus AFBC format
+
+Cedrus writes 4:2:0 H.264 frame pictures as AFBC on request, 4 lines
+down in the buffer like its H.265 output. Do as the H.265 decoder
+does: take a DMA_DRM-only format, and tell downstream where the picture
+is with a GstVideoCropMeta. A peer that takes the AFBC caps but not the
+crop meta fails the allocation, as with H.265.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/v4l2codecs/gstv4l2codech264dec.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/sys/v4l2codecs/gstv4l2codech264dec.c b/sys/v4l2codecs/gstv4l2codech264dec.c
+index f868c32..b08d1f1 100644
+--- a/sys/v4l2codecs/gstv4l2codech264dec.c
++++ b/sys/v4l2codecs/gstv4l2codech264dec.c
+@@ -231,6 +231,7 @@ gst_v4l2_codec_h264_dec_open (GstVideoDecoder * decoder)
+         ("gst_v4l2_decoder_open() failed: %s", g_strerror (errno)));
+     return FALSE;
+   }
++  gst_v4l2_decoder_set_crops_picture_top (self->decoder, TRUE);
+ 
+   if (!gst_v4l2_decoder_get_controls (self->decoder, control,
+           G_N_ELEMENTS (control))) {
+@@ -475,6 +476,14 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
+     return FALSE;
+   }
+ 
++  if (gst_v4l2_decoder_get_picture_top (self->decoder) &&
++      !gst_query_find_allocation_meta (query, GST_VIDEO_CROP_META_API_TYPE,
++          NULL)) {
++    GST_ERROR_OBJECT (self, "The picture needs cropping, but downstream "
++        "does not support GstVideoCropMeta");
++    return FALSE;
++  }
++
+   /* Check if we can zero-copy buffers */
+   if (!has_videometa) {
+     GstVideoInfo ref_vinfo;
+@@ -526,6 +535,11 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
+       gst_v4l2_codec_pool_new (self->src_allocator, &self->vinfo_drm);
+ 
+ no_internal_changes:
++  if (GST_VIDEO_INFO_FORMAT (&self->vinfo_drm.vinfo) ==
++      GST_VIDEO_FORMAT_DMA_DRM)
++    return gst_v4l2_decoder_decide_dma_drm_only_allocation (query,
++        &self->vinfo_drm);
++
+   /* Our buffer pool is internal, we will let the base class create a video
+    * pool, and use it if we are running out of buffers or if downstream does
+    * not support GstVideoMeta */
+@@ -1196,6 +1210,16 @@ gst_v4l2_codec_h264_dec_ensure_output_buffer (GstV4l2CodecH264Dec * self,
+     return FALSE;
+   }
+ 
++  /* The rows above the picture (cedrus AFBC) */
++  if (gst_v4l2_decoder_get_picture_top (self->decoder)) {
++    GstVideoCropMeta *crop = gst_buffer_add_video_crop_meta (buffer);
++
++    crop->x = 0;
++    crop->y = gst_v4l2_decoder_get_picture_top (self->decoder);
++    crop->width = self->display_width;
++    crop->height = self->display_height;
++  }
++
+   frame->output_buffer = buffer;
+   return TRUE;
+ }

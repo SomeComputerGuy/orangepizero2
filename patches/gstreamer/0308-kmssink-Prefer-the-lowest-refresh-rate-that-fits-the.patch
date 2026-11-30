@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 16:10:49 +0000
+Subject: [PATCH 308/309] kmssink: Prefer the lowest refresh rate that fits the
+ frame rate
+
+find_mode_for_video() took the first mode of the video size whose
+refresh rate is a multiple of the frame rate. The connector lists the
+highest refresh rates first, so 30 fps video got a 60 Hz mode even when
+the display offers 30 Hz.
+
+At 3840x2160 the scanout at 60 Hz takes twice the memory bandwidth of
+30 Hz. On the Allwinner H616 that slows the video engine down: a 4K
+H.264 frame takes 37.5 ms to decode at 60 Hz, more than the 33.3 ms a
+30 fps frame may take, and 28.6 ms at 30 Hz.
+
+Take the progressive matching mode with the lowest refresh rate.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/kms/gstkmssink.c | 26 ++++++++++++++++++--------
+ 1 file changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index 530462d..7a6926a 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -819,14 +819,15 @@ mode_refresh_rate (const drmModeModeInfo * mode)
+   return den > 0 ? num / den : 0;
+ }
+ 
+-/* Pick the first mode of the video size, preferring one whose refresh rate is
+- * an integer multiple of the video frame rate */
++/* Pick the first mode of the video size, preferring the progressive one with
++ * the lowest refresh rate that is an integer multiple of the video frame
++ * rate */
+ static drmModeModeInfo *
+ find_mode_for_video (GstKMSSink * self, drmModeConnector * conn,
+     GstVideoInfo * vinfo)
+ {
+-  drmModeModeInfo *first = NULL;
+-  gdouble fps = 0;
++  drmModeModeInfo *first = NULL, *match = NULL;
++  gdouble fps = 0, match_refresh = 0;
+   gint64 best_area = 0;
+   gboolean best_rate_ok = FALSE;
+   gint i;
+@@ -849,15 +850,24 @@ find_mode_for_video (GstKMSSink * self, drmModeConnector * conn,
+     if (fps <= 0)
+       break;
+ 
++    if (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN))
++      continue;
++
+     refresh = mode_refresh_rate (mode);
+     multiple = round (refresh / fps);
+-    if (multiple >= 1 && fabs (refresh - multiple * fps) < refresh * 0.0005) {
+-      GST_DEBUG_OBJECT (self, "mode %s@%.3f matches the frame rate %.3f",
+-          mode->name, refresh, fps);
+-      return mode;
++    if (multiple >= 1 && fabs (refresh - multiple * fps) < refresh * 0.0005 &&
++        (!match || refresh < match_refresh)) {
++      match = mode;
++      match_refresh = refresh;
+     }
+   }
+ 
++  if (match) {
++    GST_DEBUG_OBJECT (self, "mode %s@%.3f matches the frame rate %.3f",
++        match->name, match_refresh, fps);
++    return match;
++  }
++
+   if (first || self->plane_is_primary)
+     return first;
+ 

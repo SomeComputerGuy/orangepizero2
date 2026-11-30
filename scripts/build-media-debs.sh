@@ -9,7 +9,8 @@
 #                       v4l2sljpegdec (cedrus JPEG) and jpegparse sampling-factors caps; 02xx: MPEG-1 D-pictures,
 #                       AVS1/AVS+, AVS2, MPEG-4 Part 2, H.263 and Sorenson Spark decoders, their video packet
 #                       and GOB positions for cedrus; stateless encoders on single-planar drivers; 03xx: cedrus
-#                       AFBC output straight to kmssink (every variant)
+#                       AFBC output straight to kmssink, kmssink takes the lowest refresh rate that fits the frame
+#                       rate, the picture pool has 4 spare pictures for the buffers downstream holds (every variant)
 #   gst-plugins-good1.0 shared 00xx: v4l2transform input colorimetry, souphttpsrc HEAD probe race, no colorimetry
 #                       probe for compressed OUTPUT formats, v4l2videoenc/v4l2bufferpool error buffers; ours 01xx:
 #                       stateful v4l2jpegdec on cedrus: 1:4:0:0 colorimetry, system memory for an ANY peer,
@@ -23,6 +24,9 @@
 #                       console VT's input; server and desktop variants)
 #   systemd             upstream backport (v261-stable c930a914f8): PID 1 does not send the ANSI size query to a
 #                       virtual console (no reply for it to race other readers of the VT for; every variant)
+#   libdrm              0001: the IN_FORMATS iterator tests format bits above 31 with a 64-bit shift (kmssink lost
+#                       YUV420_8BIT AFBC on the 43-format DE33 overlay plane); debian 0001: libdrm2 takes the
+#                       archive's libdrm-common (every variant)
 # A build stamp makes sure an unchanged source is not rebuilt.
 # Rootless: mmdebstrap --mode=unshare + qemu-user binfmt, no sudo.
 # Usage: build-media-debs.sh [--force] [source...]     (default: every source below, in the SOURCES order)
@@ -124,8 +128,9 @@ declare -A VERSION=(
   [mesa]=26.3.0-0ubuntu1
   [plymouth]=24.004.60+git20250831.4a3c171d-0ubuntu10
   [systemd]=261.3-0ubuntu3
+  [libdrm]=2.4.134-3
 )
-declare -A REV=([ffmpeg]=17 [mpv]=3 [gst-plugins-bad1.0]=8 [gst-plugins-good1.0]=7 [mesa]=2 [plymouth]=1 [systemd]=1)
+declare -A REV=([ffmpeg]=18 [mpv]=5 [gst-plugins-bad1.0]=9 [gst-plugins-good1.0]=7 [mesa]=2 [plymouth]=1 [systemd]=1 [libdrm]=1)
 # Sources built from a newer upstream release than the archive has: the archive source package whose debian/
 # directory is used (patches/<dir>/debian/*.patch adapt it), and the upstream tarballs unpacked in place of its
 # source ("file sha256 directory url" per tarball; directory relative to the source tree)
@@ -133,7 +138,7 @@ declare -A DEBIAN_FROM=([mesa]=26.2.4-1ubuntu1)
 declare -A UPSTREAM=([mesa]="mesa-26.3.0.tar.xz 91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a . https://archive.mesa3d.org/mesa-26.3.0.tar.xz
 venus-protocol-v1.1.3.tar.gz c5a362ca28e0a35042db1baeadaf9183500b216841e49d72714b80bae50b4445 subprojects/venus-protocol-1.1.3 https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/v1.1.3/venus-protocol-v1.1.3.tar.gz")
 DL=$TOP/build/media-dl         # download cache of the upstream tarballs
-declare -A PDIR=([ffmpeg]=ffmpeg [mpv]=mpv [gst-plugins-bad1.0]=gstreamer [gst-plugins-good1.0]=gst-plugins-good1.0 [mesa]=mesa [plymouth]=plymouth [systemd]=systemd)
+declare -A PDIR=([ffmpeg]=ffmpeg [mpv]=mpv [gst-plugins-bad1.0]=gstreamer [gst-plugins-good1.0]=gst-plugins-good1.0 [mesa]=mesa [plymouth]=plymouth [systemd]=systemd [libdrm]=libdrm)
 # Architecture: all sources (built with -A); the rest build their arm64 packages
 declare -A BUILD=()
 # Extra archive pockets a source needs (its VERSION is only there, e.g. a security update); they are added to that
@@ -145,7 +150,7 @@ if [ "${1:-}" = --force ]; then FORCE=1; shift; fi
 if [ $# -gt 0 ]; then
   SOURCES=("$@")
 else
-  SOURCES=(ffmpeg mpv gst-plugins-bad1.0 gst-plugins-good1.0 mesa plymouth systemd)
+  SOURCES=(ffmpeg mpv gst-plugins-bad1.0 gst-plugins-good1.0 mesa plymouth systemd libdrm)
 fi
 
 # apt cache: apt-cacher-ng on 127.0.0.1:3142 is used if it is listening

@@ -1,7 +1,7 @@
 # FFmpeg v4l2-request patches
 
 Base: Ubuntu `ffmpeg 7:8.1.2-2ubuntu2` (= FFmpeg tag n8.1.2). Applied in file-name order, appended to
-debian/patches/series (scripts/build-media-debs.sh). All 58 apply with fuzz 0 on the Ubuntu source.
+debian/patches/series (scripts/build-media-debs.sh). All 59 apply with fuzz 0 on the Ubuntu source.
 
 | range | source |
 |---|---|
@@ -37,6 +37,7 @@ debian/patches/series (scripts/build-media-debs.sh). All 58 apply with fuzz 0 on
 | 0341 | H.264: a change of frame_mbs_only_flag at the same picture size sets the hwaccel up again, like a bit depth change (cedrus refuses an interlaced SPS while AFBC buffers are allocated; the new session gets linear frames) |
 | 0342 | MJPEG hwaccel (`mjpeg_v4l2request`) for drivers that decode `V4L2_PIX_FMT_JPEG` with requests (cedrus): baseline 8-bit, three components, 4:2:0/4:2:2/4:4:4/4:1:1 with 1x1 chroma, one interleaved scan, Cb and Cr tables of the same content; the image is rewritten from the decoder state (default Huffman tables included). Everything else (greyscale, progressive, 4:4:0, chroma factors above 1x1 as FFmpeg's own 4:2:2/4:4:4 encoder writes them, separate scans, larger than the driver's maximum) is decoded in software from the start. An image the hwaccel accepted and cannot decode after all (AVERROR(ENOSYS): tables that change mid-stream, an image larger than the coded-data buffer) switches the rest of the stream to software. A CAPTURE buffer the driver returns with the error flag fails that frame |
 | 0343 | MJPEG decoder: each frame of the V4L2 Request API hwaccel is held back until the next image has been queued (AV_CODEC_CAP_DELAY; `-flags low_delay` turns it off), so the hardware decodes the next image while the application handles the frame: cedrus needs 29.5 ms for a 3840x2160 image, which left no room at 30 fps with one image at a time |
+| 0344 | device option `cached=1` (`-init_hw_device v4l2request=dec,cached=1 -hwaccel v4l2request -hwaccel_device dec`): for consumers that download or map the frames. The CAPTURE buffers are created with `V4L2_MEMORY_FLAG_NON_COHERENT` when the driver allows cache hints (cedrus with the kernel change fix/cedrus-capture-cache-hints), so the CPU reads cached memory; the kernel syncs the cache for each frame, which is why it is not the default. Ignored with `afbc=1` and on drivers without cache hints. mpv's `v4l2request-copy` sets it (patches/mpv 0007) |
 | debian/0001 | packaging: --enable-v4l2-request --enable-libudev |
 
 uAPIs expected by the add-on hwaccels (local copies in libavcodec/v4l2-stateless-*.h, used only when the kernel

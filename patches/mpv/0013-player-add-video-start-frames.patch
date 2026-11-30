@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 16:13:49 +0000
+Subject: [PATCH 13/13] player: add --video-start-frames
+
+Playback starts as soon as 2 frames are decoded. A hardware decoder
+that is slower for the first frames of a stream than for the rest then
+falls behind the display, and the frames of the first fraction of a
+second are dropped. On the Allwinner H616 the first 8 frames of a 4K
+HEVC stream take 16 to 33 ms each in the video engine, later frames
+10 to 13 ms, so 4K 60 fps playback dropped 1 to 9 frames 0.08 to
+0.26 s after the start.
+
+Add an option to decode more frames before the first one is shown, so
+the decoder has frames in hand when the display starts.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ DOCS/man/options.rst | 10 ++++++++++
+ options/options.c    |  1 +
+ options/options.h    |  1 +
+ player/video.c       |  9 ++++++---
+ 4 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index a850ea0..03e314a 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -1251,6 +1251,16 @@ Video
+         ``--vo=vdpau`` has its own code for the ``vo`` framedrop mode. Slight
+         differences to other VOs are possible.
+ 
++``--video-start-frames=<0-10>``
++    Decode this many frames before the first frame is shown after the start of
++    playback or a seek (default: 0, which means 2). A hardware decoder that
++    is slower for the first frames of a stream than for the rest then has
++    frames in hand instead of falling behind the display, which drops frames.
++    The frames held take decoder surfaces (see ``--hwdec-extra-frames``).
++    Every seek also waits for this many frames after the target before the
++    first one is shown: low frame rate or live streams start that many frame
++    durations later.
++
+ ``--video-latency-hacks=<yes|no>``
+     Enable some things which tend to reduce video latency by 1 or 2 frames
+     (default: no). Note that this option might be removed without notice once
+diff --git a/options/options.c b/options/options.c
+index 716c3e6..b1139ae 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -809,6 +809,7 @@ static const m_option_t mp_opts[] = {
+         {"decoder", 2},
+         {"decoder+vo", 3})},
+     {"video-latency-hacks", OPT_BOOL(video_latency_hacks)},
++    {"video-start-frames", OPT_INT(video_start_frames), M_RANGE(0, 10)},
+ 
+     {"untimed", OPT_BOOL(untimed)},
+ 
+diff --git a/options/options.h b/options/options.h
+index 12dafea..1a1561b 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -265,6 +265,7 @@ typedef struct MPOpts {
+     int autosync;
+     int frame_dropping;
+     bool video_latency_hacks;
++    int video_start_frames;
+     int term_osd;
+     bool term_osd_bar;
+     char *term_osd_bar_chars;
+diff --git a/player/video.c b/player/video.c
+index 0e1ac29..d1c36cd 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -429,9 +429,12 @@ static int get_req_frames(struct MPContext *mpctx, bool eof)
+     // Normally require at least 2 frames, so we can compute a frame duration.
+     int min = 2;
+ 
+-    // On the first frame, output a new frame as quickly as possible.
+-    if (mpctx->video_pts == MP_NOPTS_VALUE)
+-        return min;
++    // On the first frame, output a new frame as quickly as possible, unless
++    // the user asked for more frames to be decoded before playback starts.
++    if (mpctx->video_pts == MP_NOPTS_VALUE) {
++        return MPCLAMP(mpctx->opts->video_start_frames, min,
++                       MP_ARRAY_SIZE(mpctx->next_frames) - 1);
++    }
+ 
+     int req = vo_get_num_req_frames(mpctx->video_out);
+     return MPCLAMP(req, min, MP_ARRAY_SIZE(mpctx->next_frames) - 1);

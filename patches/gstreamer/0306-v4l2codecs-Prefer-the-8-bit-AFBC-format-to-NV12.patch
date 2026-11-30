@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 19:25:49 +0000
+Subject: [PATCH 306/309] v4l2codecs: Prefer the 8-bit AFBC format to NV12
+
+Sort the 8-bit 16x16 split AFBC format before linear NV12, as the 10-bit
+one already is before P010. It is a DMA_DRM-only format, so a peer only
+takes it if it can show the modifier, and the decoder and a display
+engine that reads AFBC then move far less data. On an Allwinner H616
+(cedrus) at 3840x2160 the linear formats do not decode in real time
+while the output is scanned out; with AFBC 60 fps H.265 and VP9 play
+without a dropped frame.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/v4l2codecs/gstv4l2format.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sys/v4l2codecs/gstv4l2format.c b/sys/v4l2codecs/gstv4l2format.c
+index 6bd1b60..584109f 100644
+--- a/sys/v4l2codecs/gstv4l2format.c
++++ b/sys/v4l2codecs/gstv4l2format.c
+@@ -68,9 +68,9 @@ static const GstV4l2FormatDesc gst_v4l2_descriptions[] = {
+   {V4L2_PIX_FMT_SUNXI_TILED_NV12, GST_VIDEO_FORMAT_NV12_32L32,      DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_NV12_4L4,         GST_VIDEO_FORMAT_NV12_4L4,        DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_NC12,             GST_VIDEO_FORMAT_UNKNOWN,         DRM_FORMAT_NV12,    DRM_FORMAT_MOD_BROADCOM_SAND128, 2},
++  {V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT, GST_VIDEO_FORMAT_UNKNOWN, DRM_FORMAT_YUV420_8BIT, AFBC_16X16_SPLIT_SPARSE, 1},
+   {V4L2_PIX_FMT_NV12,             GST_VIDEO_FORMAT_NV12,            DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_YUV420M,          GST_VIDEO_FORMAT_I420,            DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+-  {V4L2_PIX_FMT_YUV420_8_AFBC_16X16_SPLIT, GST_VIDEO_FORMAT_UNKNOWN, DRM_FORMAT_YUV420_8BIT, AFBC_16X16_SPLIT_SPARSE, 1},
+ };
+ /* *INDENT-ON* */
+ #define GST_V4L2_FORMAT_DESC_COUNT (G_N_ELEMENTS (gst_v4l2_descriptions))

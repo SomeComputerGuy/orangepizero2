@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 12:57:56 +0000
+Subject: [PATCH 12/13] context_drm_egl: allocate and clear the swapchain
+ buffers at init
+
+Mesa allocates the buffers of the GBM surface at their first use. At
+3840x2160 on an Allwinner H616 (Mali-G31) the first draw into each new
+buffer took 46 to 225 ms, against a frame time of 16.7 ms at 60 Hz, and
+1 to 13 frames at the start of every 4K clip were dropped.
+
+Allocating the buffers at init alone (lock and release each once) left
+the first draw into each of them slow: 12 ms plus 12 ms in
+eglSwapBuffers, still 1 to 3 dropped frames at 60 Hz. Also draw a clear
+into each buffer before its swap at init, so that the buffers are
+allocated, drawn into and have a framebuffer before playback starts.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/opengl/context_drm_egl.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
+index 1694200..0b27805 100644
+--- a/video/out/opengl/context_drm_egl.c
++++ b/video/out/opengl/context_drm_egl.c
+@@ -607,6 +607,25 @@ static bool drm_egl_init(struct ra_ctx *ctx)
+         goto err;
+     }
+ 
++    struct gbm_bo *spare[4];
++    int num_spare = 0;
++    while (num_spare < MPMIN(ctx->vo->opts->swapchain_depth, (int)MP_ARRAY_SIZE(spare)) &&
++           gbm_surface_has_free_buffers(p->gbm.surface))
++    {
++        p->gl.ClearColor(0, 0, 0, 0);
++        p->gl.Clear(GL_COLOR_BUFFER_BIT);
++        eglSwapBuffers(p->egl.display, p->egl.surface);
++        struct gbm_bo *bo = gbm_surface_lock_front_buffer(p->gbm.surface);
++        if (!bo)
++            break;
++        update_framebuffer_from_bo(ctx, bo);
++        spare[num_spare++] = bo;
++    }
++    for (int n = 0; n < num_spare; n++)
++        gbm_surface_release_buffer(p->gbm.surface, spare[n]);
++    MP_VERBOSE(ctx, "Allocated %d more swapchain buffers\n", num_spare);
++    update_framebuffer_from_bo(ctx, new_bo);
++
+     if (!vo_drm_acquire_crtc(ctx->vo->drm)) {
+         MP_ERR(ctx, "Failed to set CRTC for connector %u: %s\n",
+                drm->connector->connector_id, mp_strerror(errno));

@@ -70,10 +70,10 @@ H616 UART series. Our patches sit on top of theirs.
 ### Hardware video decoding
 
 Mainline gained basic H616 video engine support in the Linux 7.4 development cycle. This build adds decoding of the
-formats below; the output matches the reference decoders. Real-time playback is not there yet above 1080p: 4K plays
-at full rate only for 10-bit VP9 in GStreamer. Every other 4K stream drops frames or plays too slowly: the video engine alone
-is fast enough (measured with HDMI off), but a 4K60 picture on the screen takes so much of the memory bandwidth
-that each 4K picture takes 50-65 % longer to decode (being worked on).
+formats below; the output matches the reference decoders. 4K playback without dropped frames is not proven on the
+TV yet: with the latest packages the players' own counts show 0 dropped frames on almost every 4K test clip (see
+Testing), using the compressed (AFBC) frame format, which a 4K60 screen needs because it takes much of the memory
+bandwidth.
 
 - VP9 profile 0 and profile 2 (10-bit) up to 4K, including resolution changes inside a stream.
 - H.265 Main and Main10 up to 4K, and H.265 up to 6144x3456 (decoded at about 30 fps without a display); 6K 10-bit
@@ -86,9 +86,9 @@ that each 4K picture takes 50-65 % longer to decode (being worked on).
   4K MJPEG plays at about 14 fps).
 - The DI300 deinterlacer (board-tested 2026-11-03; later fixes not tested on the board).
 - FFmpeg and mpv (desktop variant) and GStreamer (every variant) built to use these decoders, with software
-  fallback for streams the hardware cannot decode. On the current image mpv drops about half the frames at 1080p60
-  with its default GPU output, and every 1080p60 clip still drops frames with its fast profile (being fixed). VC-1, AVS and AVS2 playback on
-  a screen is not tested.
+  fallback for streams the hardware cannot decode. The last built image (before these packages) still drops frames
+  in mpv at 1080p60; the packages in this repository carry the fixes, not yet checked at 1080p60. VC-1, AVS and
+  AVS2 playback on a screen is not tested.
 
 Upstream status: the new decoder interfaces (AVS, AVS2, MPEG-1, MPEG-4, VC-1) and our fixes are not sent yet; they
 depend on the unposted base work. One fix for the mainline VP8 decoder is sent (linux-media). The FFmpeg hardware
@@ -329,6 +329,12 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   compressed (AFBC) format for H.264 too (new, exact against the uncompressed output) cuts the time under a 4K
   screen from 44.7 to 37.8 ms per H.264 4K picture and from 21-25 to 11-16 ms for H.265 and VP9: still too slow for
   H.264 4K30 and H.265 4K60. Not in the image yet; playback on the TV not tested yet.
+- 2026-11-29/30, the packages in this commit on the board with HDMI at 4K but no camera (frame counts from the
+  players, not yet checked on the TV): mpv (overlay and GPU output) plays every 4K 24-60 fps test clip with 0
+  dropped frames, the 4K60 HEVC film in its overlay output still drops 1 frame now and then (fix being tested).
+  GStreamer drops 0 frames in 12 of 12 4K60/4K24 runs when a 2 s queue sits before the decoder, as playbin3 has;
+  without it a slow SD card read stalls the decoder. A pause to buffer in mpv on a 4K film was traced to SD
+  writes delaying the reads (fix being tested).
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.

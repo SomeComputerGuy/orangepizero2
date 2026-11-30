@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 09:02:23 +0000
+Subject: [PATCH 10/13] hwdec: load v4l2request-overlay before the GL interops
+
+With --gpu-hwdec-interop=auto the GL interop was loaded first and took
+every v4l2request frame: linear NV12 from the decoder, composed by the
+GPU into a surface as large as the screen. On an Allwinner H616 that
+drops more than half of the frames of any 3840x2160 stream, where the
+display engine shows the same frames from a plane without a copy.
+
+List the overlay interop first. It only loads on a DRM context with
+atomic modesetting and a video plane, and then shows every DRM PRIME
+frame on the plane, with no fallback to the GL interop: no GL scaling or
+shaders, and screenshots of the window lack the video. On other contexts
+the GL interop is used as before. vo_gpu_next maps frames only, so its
+hwdec context no longer loads overlay interops at all (it dereferenced
+their missing mapper).
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/gpu/hwdec.c   | 7 ++++++-
+ video/out/gpu/hwdec.h   | 2 ++
+ video/out/vo_gpu_next.c | 1 +
+ 3 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/video/out/gpu/hwdec.c b/video/out/gpu/hwdec.c
+index f50b927..2896f9f 100644
+--- a/video/out/gpu/hwdec.c
++++ b/video/out/gpu/hwdec.c
+@@ -71,13 +71,15 @@ const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
+ #if HAVE_VDPAU_GL_X11
+     &ra_hwdec_vdpau,
+ #endif
++#if HAVE_V4L2REQUEST
++    &ra_hwdec_v4l2request_overlay,
++#endif
+ #if HAVE_DRM
+     &ra_hwdec_drmprime,
+     &ra_hwdec_drmprime_overlay,
+ #endif
+ #if HAVE_V4L2REQUEST
+     &ra_hwdec_v4l2request,
+-    &ra_hwdec_v4l2request_overlay,
+ #endif
+ #if HAVE_ANDROID_MEDIA_NDK
+     &ra_hwdec_aimagereader,
+@@ -232,6 +234,9 @@ int ra_hwdec_validate_drivers_only_opt(struct mp_log *log,
+ static void load_add_hwdec(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *devs,
+                            const struct ra_hwdec_driver *drv, bool is_auto)
+ {
++    if (ctx->no_overlays && drv->overlay_frame)
++        return;
++
+     // Don't load duplicate hwdecs
+     for (int j = 0; j < ctx->num_hwdecs; j++) {
+         if (ctx->hwdecs[j]->driver == drv)
+diff --git a/video/out/gpu/hwdec.h b/video/out/gpu/hwdec.h
+index 545baef..0f42269 100644
+--- a/video/out/gpu/hwdec.h
++++ b/video/out/gpu/hwdec.h
+@@ -14,6 +14,8 @@ struct ra_hwdec_ctx {
+     struct mp_log *log;
+     struct mpv_global *global;
+     struct ra_ctx *ra_ctx;
++    // The VO only maps frames: never load an overlay interop
++    bool no_overlays;
+ 
+     bool loading_done;
+     struct ra_hwdec **hwdecs;
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index 2d95eb8..6255e89 100644
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -2153,6 +2153,7 @@ static int preinit(struct vo *vo)
+         .log = p->log,
+         .global = p->global,
+         .ra_ctx = p->ra_ctx,
++        .no_overlays = true,
+     };
+ 
+     vo->hwdec_devs = hwdec_devices_create();

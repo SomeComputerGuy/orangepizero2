@@ -1,0 +1,40 @@
+From 26632152ce72ed56b6ae7b892d8ff3a4ffbb5467 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 13:16:14 +0000
+Subject: [PATCH] xf86drmMode: test the 64-bit format mask with a 64-bit shift
+
+drmModeFormatModifierBlobIterNext() tests bit (fmt_idx - offset) of the
+64-bit formats mask of an IN_FORMATS modifier with an int shift. For a
+plane with more than 31 formats, the formats from index 31 on are
+matched against the wrong bits, so the iterator reports modifiers for
+formats that do not have them and drops those that do.
+
+On the Allwinner H616 display engine, whose video planes list 43
+formats, it reported the AFBC modifiers for DRM_FORMAT_YUV420 and
+DRM_FORMAT_YVYU, which have no AFBC, and not for DRM_FORMAT_YUV420_8BIT,
+so GStreamer's kmssink did not offer 8-bit AFBC to the video decoder.
+
+Shift a 64-bit one.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ xf86drmMode.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/xf86drmMode.c b/xf86drmMode.c
+index a4873a0..33c9d16 100644
+--- a/xf86drmMode.c
++++ b/xf86drmMode.c
+@@ -808,7 +808,7 @@ static bool _drmModeFormatModifierGetNext(const drmModePropertyBlobRes *blob,
+ 		if (iter->fmt_idx < mod->offset ||
+ 		    iter->fmt_idx >= mod->offset + 64)
+ 			continue;
+-		if (!(mod->formats & (1 << (iter->fmt_idx - mod->offset))))
++		if (!(mod->formats & (1ULL << (iter->fmt_idx - mod->offset))))
+ 			continue;
+ 
+ 		iter->mod = mod->modifier;
+-- 
+2.55.0
+

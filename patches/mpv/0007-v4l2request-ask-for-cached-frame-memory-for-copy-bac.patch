@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 08:27:17 +0000
+Subject: [PATCH] v4l2request: ask for cached frame memory for copy-back
+ decoding
+
+v4l2request-copy downloads every decoded frame. The decoder's buffers
+are uncached memory by default, and the copy out of them is several
+times slower than a copy from cached memory.
+
+Create the device of the copy-back mode with cached=1, which makes
+FFmpeg's v4l2request hwcontext ask the driver for cached buffer memory.
+An FFmpeg or a driver without it decodes as before.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/v4l2request.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/video/v4l2request.c b/video/v4l2request.c
+index 2aa4d14..91dec1d 100644
+--- a/video/v4l2request.c
++++ b/video/v4l2request.c
+@@ -15,6 +15,7 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <libavutil/dict.h>
+ #include <libavutil/hwcontext.h>
+ 
+ #include "hwdec.h"
+@@ -23,7 +24,13 @@ static struct AVBufferRef *v4l2request_create_standalone(struct mpv_global *glob
+         struct mp_log *log, struct hwcontext_create_dev_params *params)
+ {
+     AVBufferRef* ref = NULL;
+-    av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_V4L2REQUEST, NULL, NULL, 0);
++    AVDictionary *opts = NULL;
++
++    // This device is for copy-back decoding (v4l2request-copy): every frame
++    // is read by the CPU.
++    av_dict_set(&opts, "cached", "1", 0);
++    av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_V4L2REQUEST, NULL, opts, 0);
++    av_dict_free(&opts);
+ 
+     return ref;
+ }
+-- 
+2.55.0
+

@@ -57,5 +57,6 @@ d0aa6f9945ffb0d439a48645f954f9050cd2d60dc3bb5526ae647df2109eedd7  0332-avcodec-m
 cf2636cc2eb806a2da9d392294ae36235647bd974cc0888fd484f2919cef5086  0341-avcodec-h264-set-the-hwaccel-up-again-when-frame_mbs.patch
 81f3130dbae8831710e78ed5725b44a88bcb78a539fb56202c7ede11d31585d2  0342-avcodec-add-V4L2-Request-API-MJPEG-hwaccel.patch
 fd9902b87186fcab1fb3541372cd2a08afb21ce03f5f1820288826975b681985  0343-avcodec-mjpegdec-hold-a-frame-back-for-the-V4L2-Reque.patch
+990bbb8f152a1f0b1e17dba72fbb36582a7cf6a35ccf376f817909f17f7bfa5e  0344-avutil-hwcontext_v4l2request-add-a-device-option-for.patch
 bc4e47dc691c4aeb0a1da47504213ca2e0a53a0535211951e156332bf94232cb  debian/0001-debian-Enable-the-V4L2-Request-API-hwaccels-on-Linux.patch
-f949df727d0a5095834596f62b637fd72491eb187b219e4370e02fadeeb6c5a9  README.md
+b4af3754042a11c3e1e7fed950e330330cfedfab4b60682b2b5fa1e548c2545f  README.md

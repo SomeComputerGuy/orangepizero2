@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 29 Nov 2026 13:30:00 +0000
+Subject: [PATCH] debian: let libdrm2 take the archive's libdrm-common
+
+Only the arm64 packages are rebuilt (+opiz2.N). libdrm2 asked for a
+libdrm-common of at least its own source version, which no archive
+libdrm-common has; ask for the same upstream version instead.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+--- a/debian/control
++++ b/debian/control
+@@ -49,7 +49,7 @@
+ Package: libdrm2
+ Architecture: linux-any hurd-any
+ Depends:
+- libdrm-common (>= ${source:Version}),
++ libdrm-common (>= ${source:Upstream-Version}),
+  ${shlibs:Depends},
+  ${misc:Depends},
+ Multi-Arch: same

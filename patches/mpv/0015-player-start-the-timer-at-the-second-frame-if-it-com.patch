@@ -1,0 +1,43 @@
+From 5b0dad318519710ee17464bc5a5db308871821cb Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Mon, 30 Nov 2026 23:41:28 +0000
+Subject: [PATCH 15/16] player: start the timer at the second frame if it comes
+ late
+
+Without audio the frame timer starts when the first frame is on screen.
+The second frame can only be queued after the work that follows the
+playback restart: scripts initialize and read properties, and some of
+those reads wait for the VO thread, which may be blocked for a vblank or
+two in the flip of an OSD redraw. The second frame is then late and the
+VO drops it, often the third as well.
+
+On the Orange Pi Zero2 at 3840x2160 this took up to 59 ms at 60 Hz and
+83 ms at 24 Hz, and dropped 1 to 3 frames at the start of 6 of 25 plays.
+
+Display sync already disregards the timing of the first frame in this
+case. Do the same with the timer.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ player/video.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/player/video.c b/player/video.c
+index d1c36cd..84a4ea6 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -633,6 +633,10 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
+         if (mpctx->time_frame < -0.2 || opts->untimed ||
+             (vo->driver->caps & VO_CAP_UNTIMED))
+             mpctx->time_frame = 0;
++        // As with display sync: if the second frame comes late after the
++        // restart, disregard the timing of the first one.
++        if (mpctx->num_past_frames == 1 && mpctx->time_frame < 0)
++            mpctx->time_frame = 0;
+     }
+ }
+ 
+-- 
+2.55.0
+

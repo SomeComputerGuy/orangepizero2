@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Mon, 30 Nov 2026 22:12:52 +0000
+Subject: [PATCH 310/310] kmssink: Set the plane's YCbCr encoding and range
+ from the caps
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/kms/gstkmssink.c | 64 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 64 insertions(+)
+
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index 7a6926a..249e1a6 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -1575,6 +1575,68 @@ gst_kms_sink_update_plane_properties (GstKMSSink * self)
+   gst_kms_sink_update_properties (&iter, self->plane_props);
+ }
+ 
++static void
++set_plane_enum_property (GstKMSSink * self, drmModeObjectPropertiesPtr props,
++    const gchar * name, const gchar * enum_name)
++{
++  guint i;
++  gint j;
++
++  if (self->plane_props && gst_structure_has_field (self->plane_props, name))
++    return;
++
++  for (i = 0; i < props->count_props; i++) {
++    drmModePropertyPtr prop = drmModeGetProperty (self->fd, props->props[i]);
++
++    if (prop && !strcmp (prop->name, name) &&
++        drm_property_type_is (prop, DRM_MODE_PROP_ENUM)) {
++      for (j = 0; j < prop->count_enums; j++) {
++        if (strcmp (prop->enums[j].name, enum_name))
++          continue;
++        if (drmModeObjectSetProperty (self->fd, self->plane_id,
++                DRM_MODE_OBJECT_PLANE, prop->prop_id, prop->enums[j].value))
++          GST_WARNING_OBJECT (self, "Failed to set %s to %s", name, enum_name);
++        break;
++      }
++    }
++    drmModeFreeProperty (prop);
++  }
++}
++
++static void
++gst_kms_sink_set_plane_colorimetry (GstKMSSink * self,
++    const GstVideoColorimetry * cinfo)
++{
++  drmModeObjectPropertiesPtr props;
++  const gchar *encoding;
++
++  if (cinfo->matrix == GST_VIDEO_COLOR_MATRIX_RGB)
++    return;
++
++  props = drmModeObjectGetProperties (self->fd, self->plane_id,
++      DRM_MODE_OBJECT_PLANE);
++  if (!props)
++    return;
++
++  switch (cinfo->matrix) {
++    case GST_VIDEO_COLOR_MATRIX_BT601:
++      encoding = "ITU-R BT.601 YCbCr";
++      break;
++    case GST_VIDEO_COLOR_MATRIX_BT2020:
++      encoding = "ITU-R BT.2020 YCbCr";
++      break;
++    default:
++      encoding = "ITU-R BT.709 YCbCr";
++      break;
++  }
++  set_plane_enum_property (self, props, "COLOR_ENCODING", encoding);
++  set_plane_enum_property (self, props, "COLOR_RANGE",
++      cinfo->range == GST_VIDEO_COLOR_RANGE_0_255 ?
++      "YCbCr full range" : "YCbCr limited range");
++
++  drmModeFreeObjectProperties (props);
++}
++
+ static gboolean
+ get_plane_zpos (gint fd, guint32 plane_id, guint32 * prop_id, guint64 * value,
+     gboolean * is_mutable, guint64 * max)
+@@ -2265,6 +2327,8 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+ 
+   gst_kms_sink_select_plane (self, caps);
+ 
++  gst_kms_sink_set_plane_colorimetry (self, &vinfo.colorimetry);
++
+   /* discard dumb buffer pool */
+   if (self->pool) {
+     gst_buffer_pool_set_active (self->pool, FALSE);
+-- 
+2.55.0
+

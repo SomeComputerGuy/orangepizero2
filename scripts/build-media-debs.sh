@@ -4,13 +4,16 @@
 #   ffmpeg              V4L2 Request API (stateless decoder) hwaccels: Jernej Skrabec's v4l2request-mpeg4 series
 #                       (Kwiboo's hwaccels + VC-1 + MPEG-4) 00xx, shared 01xx, ours 02xx
 #                       (desktop variant only)
-#   mpv                 v4l2request hwdec + DRM PRIME interop; needs our ffmpeg (desktop variant only)
+#   mpv                 v4l2request hwdec + DRM PRIME interop; needs our ffmpeg; playback starts its timer at the
+#                       second frame when the first comes late, a late frame is dropped by the last vblank
+#                       (desktop variant only)
 #   gst-plugins-bad1.0  v4l2codecs/kmssink fixes 00xx (patches/gstreamer) and ours 01xx:
 #                       v4l2sljpegdec (cedrus JPEG) and jpegparse sampling-factors caps; 02xx: MPEG-1 D-pictures,
 #                       AVS1/AVS+, AVS2, MPEG-4 Part 2, H.263 and Sorenson Spark decoders, their video packet
 #                       and GOB positions for cedrus; stateless encoders on single-planar drivers; 03xx: cedrus
 #                       AFBC output straight to kmssink, kmssink takes the lowest refresh rate that fits the frame
-#                       rate, the picture pool has 4 spare pictures for the buffers downstream holds (every variant)
+#                       rate, the picture pool grows on demand (Michael Olbrich's MR !11150), kmssink sets the
+#                       plane's YCbCr encoding and range from the caps (every variant)
 #   gst-plugins-good1.0 shared 00xx: v4l2transform input colorimetry, souphttpsrc HEAD probe race, no colorimetry
 #                       probe for compressed OUTPUT formats, v4l2videoenc/v4l2bufferpool error buffers; ours 01xx:
 #                       stateful v4l2jpegdec on cedrus: 1:4:0:0 colorimetry, system memory for an ANY peer,
@@ -130,7 +133,7 @@ declare -A VERSION=(
   [systemd]=261.3-0ubuntu3
   [libdrm]=2.4.134-3
 )
-declare -A REV=([ffmpeg]=18 [mpv]=5 [gst-plugins-bad1.0]=9 [gst-plugins-good1.0]=7 [mesa]=2 [plymouth]=1 [systemd]=1 [libdrm]=1)
+declare -A REV=([ffmpeg]=18 [mpv]=7 [gst-plugins-bad1.0]=10 [gst-plugins-good1.0]=7 [mesa]=2 [plymouth]=1 [systemd]=1 [libdrm]=1)
 # Sources built from a newer upstream release than the archive has: the archive source package whose debian/
 # directory is used (patches/<dir>/debian/*.patch adapt it), and the upstream tarballs unpacked in place of its
 # source ("file sha256 directory url" per tarball; directory relative to the source tree)

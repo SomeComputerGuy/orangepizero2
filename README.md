@@ -235,7 +235,11 @@ Networking
   Mbit/s, no retransmits) and receive checksum offload is correct at every MTU tested. The earlier receive stall was the PC's
   USB adapter (its driver cannot send above MTU 16354). Traffic while memory and the video engine are busy failed:
   the memory controller gave Ethernet no priority, and 16 KB frames overflowed the receive buffer. Fixes written
-  (U-Boot and kernel), board proof pending. Until then the limit stays MTU 4070.
+  (U-Boot and kernel), board proof pending.
+  2026-12-01, the next image's kernel: MTU 16356 and 9000 lose no frames one direction at a time (TCP 897-981
+  Mbit/s, verified UDP), but with both directions at line rate at once the board's transmit runs short (19 frames
+  at 16356, 2 at 9000), and at line rate even MTU 1500 loses 37-41 received frames because the board never sends
+  pause frames. Pause-frame fix written and on the board test queue; the transmit cause is being tested.
 - Hardware checksums for frames larger than 1500 bytes: some sizes come out corrupted, so above MTU 1500 the kernel
   computes checksums in software. Not investigated yet.
 - An Ethernet receive fix (a frame spread over several buffers was split when memory allocation failed): the build
@@ -334,7 +338,9 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   dropped frames, the 4K60 HEVC film in its overlay output still drops 1 frame now and then (fix being tested).
   GStreamer drops 0 frames in 12 of 12 4K60/4K24 runs when a 2 s queue sits before the decoder, as playbin3 has;
   without it a slow SD card read stalls the decoder. A pause to buffer in mpv on a 4K film was traced to SD
-  writes delaying the reads (fix being tested).
+  writes delaying the reads: mpv now reads 10 s ahead. A burst of SD writes still stalled 4K playback for 2-4 s
+  in 3 of 10 runs, because mpv's own code is read back from the card; a different SD scheduler did not help
+  (2026-12-01). Keeping mpv's pages in memory is being tested.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.

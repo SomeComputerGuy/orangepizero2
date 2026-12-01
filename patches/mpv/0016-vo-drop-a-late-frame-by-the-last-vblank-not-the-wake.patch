@@ -1,0 +1,89 @@
+From 0dc10a560ab90dc43c2e18b1228ecdd1e454f349 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Mon, 30 Nov 2026 23:41:28 +0000
+Subject: [PATCH 16/16] vo: drop a late frame by the last vblank, not the
+ wakeup
+
+Without display sync a frame is dropped when its end time is before the
+time render_frame() runs. A VO that blocks in flip_page() until a vblank
+returns some time after it, and a frame drawn then still reaches the
+next vblank, so a late wakeup drops a frame that would have been shown
+on time.
+
+At 3840x2160 60 Hz on the Orange Pi Zero2 (drm, v4l2request overlay)
+playback that starts a fraction of a frame behind the clock stays there,
+and a flip that returned 3 to 8 ms after its vblank dropped a frame in
+3 of 24 plays of a 3 minute clip.
+
+Judge the frame at the last vblank before now. It is found on the vsync
+grid from the presentation feedback of the last flip, which can lag by
+a few flips. VOs without the feedback keep the old behaviour, and the
+threshold never moves past the old one.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/vo.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/video/out/vo.c b/video/out/vo.c
+index c9cde30..b34a821 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -149,6 +149,7 @@ struct vo_internal {
+     int num_vsync_samples;
+     int64_t num_total_vsync_samples;
+     int64_t prev_vsync;
++    int64_t flip_vsync;             // a vblank reported after the last flip, or 0
+     double base_vsync;
+     int drop_point;
+     double estimated_vsync_interval;
+@@ -697,6 +698,7 @@ static void forget_frames(struct vo *vo)
+     in->hasframe = false;
+     in->hasframe_rendered = false;
+     in->drop_count = 0;
++    in->flip_vsync = 0;
+     in->delayed_count = 0;
+     talloc_free(in->frame_queued);
+     in->frame_queued = NULL;
+@@ -950,8 +952,19 @@ static bool render_frame(struct vo *vo)
+     // Time at which we should flip_page on the VO.
+     int64_t target = frame->display_synced ? 0 : pts - in->flip_queue_offset;
+ 
++    // A frame drawn now can be shown at the next vblank at the earliest, so a
++    // VO thread that returns late after the last vblank does not make it late.
++    // Judge it at that vblank, found on the vsync grid from the presentation
++    // feedback (which can lag by a few flips).
++    int64_t drop_time = now;
++    if (in->flip_vsync > 0 && in->vsync_interval > 1 && now >= in->flip_vsync) {
++        int64_t vsyncs = (now - in->flip_vsync) / in->vsync_interval;
++        if (vsyncs <= vo->opts->swapchain_depth + 1)
++            drop_time = in->flip_vsync + (int64_t)(vsyncs * in->vsync_interval);
++    }
++
+     // "normal" strict drop threshold.
+-    in->dropped_frame = duration >= 0 && end_time < now;
++    in->dropped_frame = duration >= 0 && end_time < drop_time;
+ 
+     in->dropped_frame &= !frame->display_synced;
+     in->dropped_frame &= !(vo->driver->caps & VO_CAP_FRAMEDROP);
+@@ -1023,6 +1036,8 @@ static bool render_frame(struct vo *vo)
+         if (vo->driver->get_vsync)
+             vo->driver->get_vsync(vo, &vsync);
+ 
++        int64_t flip_vsync = MPMAX(vsync.last_queue_display_time, 0);
++
+         // Make up some crap if presentation feedback is missing.
+         if (vsync.last_queue_display_time <= 0)
+             vsync.last_queue_display_time = mp_time_ns();
+@@ -1032,6 +1047,7 @@ static bool render_frame(struct vo *vo)
+         mp_mutex_lock(&in->lock);
+         in->dropped_frame = prev_drop_count < vo->in->drop_count;
+         in->rendering = false;
++        in->flip_vsync = flip_vsync;
+ 
+         update_vsync_timing_after_swap(vo, &vsync);
+     }
+-- 
+2.55.0
+

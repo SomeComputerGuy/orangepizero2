@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Michael Olbrich <m.olbrich@pengutronix.de>
+Date: Thu, 26 Mar 2026 14:49:51 +0100
+Subject: [PATCH 309/309] v4l2codecs: implement on demand buffer allocation
+
+The pipeline does not fails or dead-lock without this but frames may be decoded
+later. This can result in dropped frames that are too late.
+
+Part-of: <https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11150>
+(cherry picked from MR !11150 4de68b1fdd32518c0740f8324452fc1aa13da7fb)
+[backport: encoder argument of gst_v4l2_codec_buffer_new(); return FALSE for
+encoder allocators (no decoder)]
+---
+ sys/v4l2codecs/gstv4l2codecallocator.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/sys/v4l2codecs/gstv4l2codecallocator.c b/sys/v4l2codecs/gstv4l2codecallocator.c
+index 95baa7c..b5dd3c5 100644
+--- a/sys/v4l2codecs/gstv4l2codecallocator.c
++++ b/sys/v4l2codecs/gstv4l2codecallocator.c
+@@ -388,8 +388,27 @@ gst_v4l2_codec_allocator_alloc (GstV4l2CodecAllocator * self)
+ gboolean
+ gst_v4l2_codec_allocator_create_buffer (GstV4l2CodecAllocator * self)
+ {
+-  /* TODO implement */
+-  return FALSE;
++  GstV4l2Decoder *decoder = self->decoder;
++  GstPadDirection direction = self->direction;
++  GstV4l2CodecBuffer *buf;
++  gint index;
++
++  if (!decoder)
++    return FALSE;
++
++  index = gst_v4l2_decoder_create_buffers (decoder, direction, 1);
++  if (index < 0)
++    return FALSE;
++
++  buf =
++      gst_v4l2_codec_buffer_new (GST_ALLOCATOR (self), decoder, NULL,
++      direction, index);
++  GST_OBJECT_LOCK (self);
++  ++self->pool_size;
++  g_queue_push_tail (&self->pool, buf);
++  GST_OBJECT_UNLOCK (self);
++
++  return TRUE;
+ }
+ 
+ gboolean
+-- 
+2.55.0
+

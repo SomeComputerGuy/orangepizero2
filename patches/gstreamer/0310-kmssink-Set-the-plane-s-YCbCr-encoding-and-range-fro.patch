@@ -1,97 +1,269 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 22:12:52 +0000
-Subject: [PATCH 310/310] kmssink: Set the plane's YCbCr encoding and range
- from the caps
+Subject: [PATCH 310/310] kmssink: Set the plane's YCbCr encoding and range from the
+ caps
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- sys/kms/gstkmssink.c | 64 ++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 64 insertions(+)
+ sys/kms/gstkmssink.c | 166 +++++++++++++++++++++++++++++++++++++++++++
+ sys/kms/gstkmssink.h |   9 +++
+ 2 files changed, 175 insertions(+)
 
 diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
-index 7a6926a..249e1a6 100644
+index 7a6926a..3da3de6 100644
 --- a/sys/kms/gstkmssink.c
 +++ b/sys/kms/gstkmssink.c
-@@ -1575,6 +1575,68 @@ gst_kms_sink_update_plane_properties (GstKMSSink * self)
+@@ -1575,6 +1575,154 @@ gst_kms_sink_update_plane_properties (GstKMSSink * self)
    gst_kms_sink_update_properties (&iter, self->plane_props);
  }
  
-+static void
-+set_plane_enum_property (GstKMSSink * self, drmModeObjectPropertiesPtr props,
-+    const gchar * name, const gchar * enum_name)
-+{
-+  guint i;
-+  gint j;
++static const gchar *color_prop_names[GST_KMS_N_COLOR_PROPS] = {
++  "COLOR_ENCODING", "COLOR_RANGE",
++};
 +
-+  if (self->plane_props && gst_structure_has_field (self->plane_props, name))
-+    return;
++static drmModePropertyPtr
++get_plane_property (gint fd, guint32 plane_id, const gchar * name,
++    guint64 * value)
++{
++  drmModeObjectPropertiesPtr props;
++  drmModePropertyPtr prop = NULL;
++  guint i;
++
++  props = drmModeObjectGetProperties (fd, plane_id, DRM_MODE_OBJECT_PLANE);
++  if (!props)
++    return NULL;
 +
 +  for (i = 0; i < props->count_props; i++) {
-+    drmModePropertyPtr prop = drmModeGetProperty (self->fd, props->props[i]);
-+
-+    if (prop && !strcmp (prop->name, name) &&
-+        drm_property_type_is (prop, DRM_MODE_PROP_ENUM)) {
-+      for (j = 0; j < prop->count_enums; j++) {
-+        if (strcmp (prop->enums[j].name, enum_name))
-+          continue;
-+        if (drmModeObjectSetProperty (self->fd, self->plane_id,
-+                DRM_MODE_OBJECT_PLANE, prop->prop_id, prop->enums[j].value))
-+          GST_WARNING_OBJECT (self, "Failed to set %s to %s", name, enum_name);
-+        break;
-+      }
++    prop = drmModeGetProperty (fd, props->props[i]);
++    if (prop && !strcmp (prop->name, name)) {
++      *value = props->prop_values[i];
++      break;
 +    }
 +    drmModeFreeProperty (prop);
++    prop = NULL;
 +  }
++
++  drmModeFreeObjectProperties (props);
++
++  return prop;
 +}
 +
 +static void
-+gst_kms_sink_set_plane_colorimetry (GstKMSSink * self,
++gst_kms_sink_restore_plane_colorimetry (GstKMSSink * self)
++{
++  guint i;
++
++  if (self->color_plane_id < 0)
++    return;
++
++  for (i = 0; self->fd >= 0 && i < GST_KMS_N_COLOR_PROPS; i++) {
++    if (self->color_saved_ids[i])
++      drmModeObjectSetProperty (self->fd, self->color_plane_id,
++          DRM_MODE_OBJECT_PLANE, self->color_saved_ids[i],
++          self->color_saved_values[i]);
++  }
++
++  self->color_plane_id = -1;
++  self->color_pending = FALSE;
++}
++
++/* Look up the plane's COLOR_ENCODING and COLOR_RANGE values for @cinfo; they
++ * are set with the first frame of the new caps */
++static void
++gst_kms_sink_prepare_plane_colorimetry (GstKMSSink * self,
 +    const GstVideoColorimetry * cinfo)
 +{
-+  drmModeObjectPropertiesPtr props;
-+  const gchar *encoding;
++  const gchar *enum_names[GST_KMS_N_COLOR_PROPS];
++  gboolean save = self->color_plane_id != self->plane_id;
++  guint i;
++  gint j;
++
++  self->color_pending = FALSE;
 +
 +  if (cinfo->matrix == GST_VIDEO_COLOR_MATRIX_RGB)
 +    return;
 +
-+  props = drmModeObjectGetProperties (self->fd, self->plane_id,
-+      DRM_MODE_OBJECT_PLANE);
-+  if (!props)
-+    return;
-+
 +  switch (cinfo->matrix) {
 +    case GST_VIDEO_COLOR_MATRIX_BT601:
-+      encoding = "ITU-R BT.601 YCbCr";
++      enum_names[0] = "ITU-R BT.601 YCbCr";
 +      break;
 +    case GST_VIDEO_COLOR_MATRIX_BT2020:
-+      encoding = "ITU-R BT.2020 YCbCr";
++      enum_names[0] = "ITU-R BT.2020 YCbCr";
 +      break;
 +    default:
-+      encoding = "ITU-R BT.709 YCbCr";
++      enum_names[0] = "ITU-R BT.709 YCbCr";
 +      break;
 +  }
-+  set_plane_enum_property (self, props, "COLOR_ENCODING", encoding);
-+  set_plane_enum_property (self, props, "COLOR_RANGE",
-+      cinfo->range == GST_VIDEO_COLOR_RANGE_0_255 ?
-+      "YCbCr full range" : "YCbCr limited range");
++  enum_names[1] = cinfo->range == GST_VIDEO_COLOR_RANGE_0_255 ?
++      "YCbCr full range" : "YCbCr limited range";
 +
-+  drmModeFreeObjectProperties (props);
++  if (save) {
++    memset (self->color_saved_ids, 0, sizeof (self->color_saved_ids));
++    self->color_plane_id = self->plane_id;
++  }
++
++  for (i = 0; i < GST_KMS_N_COLOR_PROPS; i++) {
++    drmModePropertyPtr prop;
++    guint64 value;
++
++    self->color_prop_ids[i] = 0;
++
++    if (self->plane_props &&
++        gst_structure_has_field (self->plane_props, color_prop_names[i]))
++      continue;
++
++    prop = get_plane_property (self->fd, self->plane_id, color_prop_names[i],
++        &value);
++    if (!prop || !drm_property_type_is (prop, DRM_MODE_PROP_ENUM)) {
++      GST_INFO_OBJECT (self, "plane %d has no %s property", self->plane_id,
++          color_prop_names[i]);
++      drmModeFreeProperty (prop);
++      continue;
++    }
++
++    if (save) {
++      self->color_saved_ids[i] = prop->prop_id;
++      self->color_saved_values[i] = value;
++    }
++
++    for (j = 0; j < prop->count_enums; j++) {
++      if (!strcmp (prop->enums[j].name, enum_names[i]))
++        break;
++    }
++
++    if (j < prop->count_enums) {
++      self->color_prop_ids[i] = prop->prop_id;
++      self->color_values[i] = prop->enums[j].value;
++      self->color_pending = TRUE;
++    } else {
++      GST_WARNING_OBJECT (self, "plane %d %s has no \"%s\" value",
++          self->plane_id, color_prop_names[i], enum_names[i]);
++    }
++
++    drmModeFreeProperty (prop);
++  }
++}
++
++/* Set the values looked up by gst_kms_sink_prepare_plane_colorimetry() with
++ * a legacy property update, when frames are not shown by atomic commits */
++static void
++gst_kms_sink_set_plane_colorimetry (GstKMSSink * self)
++{
++  guint i;
++
++  if (!self->color_pending)
++    return;
++
++  for (i = 0; i < GST_KMS_N_COLOR_PROPS; i++) {
++    if (self->color_prop_ids[i] && drmModeObjectSetProperty (self->fd,
++            self->plane_id, DRM_MODE_OBJECT_PLANE, self->color_prop_ids[i],
++            self->color_values[i]))
++      GST_WARNING_OBJECT (self, "Failed to set %s: %s", color_prop_names[i],
++          g_strerror (errno));
++  }
++
++  self->color_pending = FALSE;
 +}
 +
  static gboolean
  get_plane_zpos (gint fd, guint32 plane_id, guint32 * prop_id, guint64 * value,
      gboolean * is_mutable, guint64 * max)
-@@ -2265,6 +2327,8 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+@@ -1706,6 +1854,7 @@ gst_kms_sink_setup_plane (GstKMSSink * self)
+       self->setplane_is_sync ? "✓" : "✗");
+ 
+   gst_kms_sink_restore_plane_zpos (self);
++  gst_kms_sink_restore_plane_colorimetry (self);
+   gst_kms_sink_raise_plane (self);
+ }
+ 
+@@ -2021,6 +2170,7 @@ gst_kms_sink_stop (GstBaseSink * bsink)
+   g_clear_pointer (&self->tmp_kmsmem, gst_memory_unref);
+ 
+   gst_kms_sink_restore_plane_zpos (self);
++  gst_kms_sink_restore_plane_colorimetry (self);
+ 
+   if (self->fd >= 0) {
+     if (self->is_internal_fd)
+@@ -2265,6 +2415,8 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
  
    gst_kms_sink_select_plane (self, caps);
  
-+  gst_kms_sink_set_plane_colorimetry (self, &vinfo.colorimetry);
++  gst_kms_sink_prepare_plane_colorimetry (self, &vinfo.colorimetry);
 +
    /* discard dumb buffer pool */
    if (self->pool) {
      gst_buffer_pool_set_active (self->pool, FALSE);
+@@ -2539,6 +2691,15 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
+       goto done;
+   }
+ 
++  for (i = 0; self->color_pending && i < GST_KMS_N_COLOR_PROPS; i++) {
++    if (!self->color_prop_ids[i])
++      continue;
++    ret = drmModeAtomicAddProperty (req, self->plane_id,
++        self->color_prop_ids[i], self->color_values[i]);
++    if (ret < 0)
++      goto done;
++  }
++
+   self->flip_pending = TRUE;
+   ret = drmModeAtomicCommit (self->fd, req,
+       DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, &self->flip_pending);
+@@ -2548,6 +2709,8 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
+         &self->flip_pending);
+   if (ret)
+     self->flip_pending = FALSE;
++  else
++    self->color_pending = FALSE;
+ 
+ done:
+   drmModeAtomicFree (req);
+@@ -2918,6 +3081,8 @@ retry_set_plane:
+       "drmModeSetPlane at (%i,%i) %ix%i sourcing at (%i,%i) %ix%i",
+       result.x, result.y, result.w, result.h, src.x, src.y, src.w, src.h);
+ 
++  gst_kms_sink_set_plane_colorimetry (self);
++
+   ret = drmModeSetPlane (self->fd, self->plane_id, self->crtc_id, fb_id, 0,
+       result.x, result.y, result.w, result.h,
+       /* source/cropping coordinates are given in Q16 */
+@@ -3235,6 +3400,7 @@ gst_kms_sink_init (GstKMSSink * sink)
+   sink->conn_id = -1;
+   sink->plane_id = -1;
+   sink->raised_plane_id = -1;
++  sink->color_plane_id = -1;
+   sink->can_scale = TRUE;
+   gst_poll_fd_init (&sink->pollfd);
+   sink->poll = gst_poll_new (TRUE);
+diff --git a/sys/kms/gstkmssink.h b/sys/kms/gstkmssink.h
+index 9445828..d47bdec 100644
+--- a/sys/kms/gstkmssink.h
++++ b/sys/kms/gstkmssink.h
+@@ -43,6 +43,7 @@ G_BEGIN_DECLS
+   (G_TYPE_CHECK_CLASS_TYPE((klass), GST_TYPE_KMS_SINK))
+ 
+ #define GST_KMS_ATOMIC_N_PROPS 10
++#define GST_KMS_N_COLOR_PROPS 2
+ 
+ typedef struct _GstKMSSink GstKMSSink;
+ typedef struct _GstKMSSinkClass GstKMSSinkClass;
+@@ -81,6 +82,14 @@ struct _GstKMSSink {
+   /* zpos of the video plane before the sink raised it above the primary */
+   gint raised_plane_id;
+   guint64 raised_plane_zpos;
++  /* plane COLOR_ENCODING and COLOR_RANGE to set with the next frame */
++  guint32 color_prop_ids[GST_KMS_N_COLOR_PROPS];
++  guint64 color_values[GST_KMS_N_COLOR_PROPS];
++  gboolean color_pending;
++  /* their values before the sink changed them */
++  gint color_plane_id;
++  guint32 color_saved_ids[GST_KMS_N_COLOR_PROPS];
++  guint64 color_saved_values[GST_KMS_N_COLOR_PROPS];
+   /* planes the automatic plane selection can pick from */
+   GArray *plane_candidates;
+   gboolean restore_crtc;
 -- 
 2.55.0
 

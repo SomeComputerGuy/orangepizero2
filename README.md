@@ -239,7 +239,10 @@ Networking
   2026-12-01, the next image's kernel: MTU 16356 and 9000 lose no frames one direction at a time (TCP 897-981
   Mbit/s, verified UDP), but with both directions at line rate at once the board's transmit runs short (19 frames
   at 16356, 2 at 9000), and at line rate even MTU 1500 loses 37-41 received frames because the board never sends
-  pause frames. Pause-frame fix written and on the board test queue; the transmit cause is being tested.
+  pause frames. With the pause-frame fix (test kernel, 2026-12-01) the board sends and obeys pause frames (a
+  forced receive stall lost 10202 frames before, 0 after), half-duplex back-pressure works and the address
+  filters pass; still failing: MTU 1500 with both directions at line rate loses 33-50 received frames, and
+  100 Mbit/s half duplex counts transmit errors from repeated collisions. Fixes in progress.
 - Hardware checksums for frames larger than 1500 bytes: some sizes come out corrupted, so above MTU 1500 the kernel
   computes checksums in software. Not investigated yet.
 - An Ethernet receive fix (a frame spread over several buffers was split when memory allocation failed): the build
@@ -299,7 +302,7 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
 - The previous image (2026-11-09) passed the full image check: boot and device checks, GLES, Vulkan, OpenCL,
   hardware decoding, JPEG.
 - Verified on the board over the course of the project: boot from SD card and from the SPI flash, network boot,
-  CPU frequency scaling, thermal, CPU idle, suspend, Gigabit Ethernet (also 100 and 10 Mbit/s), WiFi client and
+  CPU frequency scaling, thermal, CPU idle, suspend, Gigabit Ethernet at MTU 1500 one direction at a time (also 100 and 10 Mbit/s), WiFi client and
   access point on both bands, Bluetooth classic pairing and data transfer, the crypto engine and the random number
   generator, the watchdog. Reboots: 60 of 60 normal, forced and `reboot -ff` reboots came back, and a kernel
   oops during shutdown is reset by the watchdog in all three cases.
@@ -340,7 +343,8 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   without it a slow SD card read stalls the decoder. A pause to buffer in mpv on a 4K film was traced to SD
   writes delaying the reads: mpv now reads 10 s ahead. A burst of SD writes still stalled 4K playback for 2-4 s
   in 3 of 10 runs, because mpv's own code is read back from the card; a different SD scheduler did not help
-  (2026-12-01). Keeping mpv's pages in memory is being tested.
+  (2026-12-01). Locking mpv's pages in memory did not stop the page-fault waits (0.04-0.28 s in 5 of 10 runs,
+  no dropped frames in that run either way); being investigated.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.

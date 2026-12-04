@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 4 Dec 2026 05:55:37 +0000
+Subject: [PATCH] kmssink: Keep the display's pixel aspect ratio over a mode
+ change
+
+The sink derives the display's pixel aspect ratio from the mode size and
+the physical size of the display. Since the sink records the size of the
+mode it sets, that ratio changed with the mode: a 640x480 mode on a 16:9
+display gave 4:3 pixels.
+
+set_caps() sizes the picture before it sets the mode, show_frame() sizes
+a buffer with a crop meta after it. So 640x480 video without a crop meta
+filled the 640x480 mode, and the same video with one was shown 480x480
+in the middle of it.
+
+Take the ratio once at start, from the mode found there, as before the
+sink recorded the new mode size.
+
+Assisted-by: Claude
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ sys/kms/gstkmssink.c | 14 ++++++++------
+ sys/kms/gstkmssink.h |  1 +
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index 3da3de6..8554545 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -2022,6 +2022,8 @@ retry_find_plane:
+ 
+   self->mm_width = conn->mmWidth;
+   self->mm_height = conn->mmHeight;
++  gst_video_calculate_device_ratio (self->hdisplay, self->vdisplay,
++      self->mm_width, self->mm_height, &self->dpy_par_n, &self->dpy_par_d);
+ 
+   GST_INFO_OBJECT (self, "display size: pixels = %dx%d / millimeters = %dx%d",
+       self->hdisplay, self->vdisplay, self->mm_width, self->mm_height);
+@@ -2220,8 +2222,8 @@ gst_kms_sink_get_caps (GstBaseSink * bsink, GstCaps * filter)
+ 
+   if (!self->can_scale) {
+     out_caps = gst_caps_new_empty ();
+-    gst_video_calculate_device_ratio (self->hdisplay, self->vdisplay,
+-        self->mm_width, self->mm_height, &dpy_par_n, &dpy_par_d);
++    dpy_par_n = self->dpy_par_n;
++    dpy_par_d = self->dpy_par_d;
+ 
+     s = gst_structure_copy (gst_caps_get_structure (caps, 0));
+     gst_structure_set (s, "width", G_TYPE_INT, self->pending_rect.w,
+@@ -2305,15 +2307,15 @@ gst_kms_sink_calculate_display_ratio (GstKMSSink * self, GstVideoInfo * vinfo,
+   video_par_n = GST_VIDEO_INFO_PAR_N (vinfo);
+   video_par_d = GST_VIDEO_INFO_PAR_D (vinfo);
+ 
+-  if (self->can_scale) {
+-    gst_video_calculate_device_ratio (self->hdisplay, self->vdisplay,
+-        self->mm_width, self->mm_height, &dpy_par_n, &dpy_par_d);
+-  } else {
++  if (!self->can_scale) {
+     *scaled_width = video_width;
+     *scaled_height = video_height;
+     goto out;
+   }
+ 
++  dpy_par_n = self->dpy_par_n;
++  dpy_par_d = self->dpy_par_d;
++
+   if (!gst_video_calculate_display_ratio (&dar_n, &dar_d, video_width,
+           video_height, video_par_n, video_par_d, dpy_par_n, dpy_par_d))
+     return FALSE;
+diff --git a/sys/kms/gstkmssink.h b/sys/kms/gstkmssink.h
+index d47bdec..5a97e2d 100644
+--- a/sys/kms/gstkmssink.h
++++ b/sys/kms/gstkmssink.h
+@@ -111,6 +111,7 @@ struct _GstKMSSink {
+   gchar *bus_id;
+ 
+   guint32 mm_width, mm_height;
++  guint dpy_par_n, dpy_par_d;
+   gpointer saved_crtc;
+   GstPoll *poll;
+   GstPollFD pollfd;
+-- 
+2.55.0
+

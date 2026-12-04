@@ -5,8 +5,8 @@
 #                       (Kwiboo's hwaccels + VC-1 + MPEG-4) 00xx, shared 01xx, ours 02xx
 #                       (desktop variant only)
 #   mpv                 v4l2request hwdec + DRM PRIME interop; needs our ffmpeg; playback starts its timer at the
-#                       second frame when the first comes late, a late frame is dropped by the last vblank
-#                       (desktop variant only)
+#                       second frame when the first comes late, a late frame is dropped by the last vblank;
+#                       --mlock keeps the pages mpv used in RAM (desktop variant only)
 #   gst-plugins-bad1.0  v4l2codecs/kmssink fixes 00xx (patches/gstreamer) and ours 01xx:
 #                       v4l2sljpegdec (cedrus JPEG) and jpegparse sampling-factors caps; 02xx: MPEG-1 D-pictures,
 #                       AVS1/AVS+, AVS2, MPEG-4 Part 2, H.263 and Sorenson Spark decoders, their video packet
@@ -20,6 +20,8 @@
 #                       decode errors reported; jpegdec greyscale with sampling factors above 1; souphttpsrc
 #                       wakes every waiter; v4l2object leaves caps it can't change alone
 #                       (every variant)
+#   gst-plugins-base1.0 urisourcebin (playbin3) reads a local file 10 s ahead of the decoders: SD reads stall
+#                       seconds behind writes (every variant)
 #   mesa                our Mesa fork for the Mali-G31 (panfrost/panvk/rusticl fixes, patches/mesa/README.md;
 #                       every variant)
 #   plymouth            upstream 0001: no spin on an incomplete CSI input sequence; 0002 (upstream MR !523):
@@ -128,12 +130,13 @@ declare -A VERSION=(
   [mpv]=0.41.0-2ubuntu5
   [gst-plugins-bad1.0]=1.28.6-1ubuntu1
   [gst-plugins-good1.0]=1.28.7-1ubuntu0.1
+  [gst-plugins-base1.0]=1.28.7-1ubuntu0.2
   [mesa]=26.3.0-0ubuntu1
   [plymouth]=24.004.60+git20250831.4a3c171d-0ubuntu10
   [systemd]=261.3-0ubuntu3
   [libdrm]=2.4.134-3
 )
-declare -A REV=([ffmpeg]=18 [mpv]=7 [gst-plugins-bad1.0]=11 [gst-plugins-good1.0]=7 [mesa]=2 [plymouth]=1 [systemd]=1 [libdrm]=1)
+declare -A REV=([ffmpeg]=18 [mpv]=7 [gst-plugins-bad1.0]=11 [gst-plugins-good1.0]=7 [gst-plugins-base1.0]=1 [mesa]=2 [plymouth]=1 [systemd]=1 [libdrm]=1)
 # Sources built from a newer upstream release than the archive has: the archive source package whose debian/
 # directory is used (patches/<dir>/debian/*.patch adapt it), and the upstream tarballs unpacked in place of its
 # source ("file sha256 directory url" per tarball; directory relative to the source tree)
@@ -141,19 +144,19 @@ declare -A DEBIAN_FROM=([mesa]=26.2.4-1ubuntu1)
 declare -A UPSTREAM=([mesa]="mesa-26.3.0.tar.xz 91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a . https://archive.mesa3d.org/mesa-26.3.0.tar.xz
 venus-protocol-v1.1.3.tar.gz c5a362ca28e0a35042db1baeadaf9183500b216841e49d72714b80bae50b4445 subprojects/venus-protocol-1.1.3 https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/v1.1.3/venus-protocol-v1.1.3.tar.gz")
 DL=$TOP/build/media-dl         # download cache of the upstream tarballs
-declare -A PDIR=([ffmpeg]=ffmpeg [mpv]=mpv [gst-plugins-bad1.0]=gstreamer [gst-plugins-good1.0]=gst-plugins-good1.0 [mesa]=mesa [plymouth]=plymouth [systemd]=systemd [libdrm]=libdrm)
+declare -A PDIR=([ffmpeg]=ffmpeg [mpv]=mpv [gst-plugins-bad1.0]=gstreamer [gst-plugins-good1.0]=gst-plugins-good1.0 [gst-plugins-base1.0]=gst-plugins-base1.0 [mesa]=mesa [plymouth]=plymouth [systemd]=systemd [libdrm]=libdrm)
 # Architecture: all sources (built with -A); the rest build their arm64 packages
 declare -A BUILD=()
 # Extra archive pockets a source needs (its VERSION is only there, e.g. a security update); they are added to that
 # source's build chroot only and are part of its build stamp, so sources without them keep their stamps
-declare -A POCKETS=([gst-plugins-good1.0]="$SUITE-updates $SUITE-security")
+declare -A POCKETS=([gst-plugins-good1.0]="$SUITE-updates $SUITE-security" [gst-plugins-base1.0]="$SUITE-updates $SUITE-security")
 
 FORCE=0
 if [ "${1:-}" = --force ]; then FORCE=1; shift; fi
 if [ $# -gt 0 ]; then
   SOURCES=("$@")
 else
-  SOURCES=(ffmpeg mpv gst-plugins-bad1.0 gst-plugins-good1.0 mesa plymouth systemd libdrm)
+  SOURCES=(ffmpeg mpv gst-plugins-bad1.0 gst-plugins-good1.0 gst-plugins-base1.0 mesa plymouth systemd libdrm)
 fi
 
 # apt cache: apt-cacher-ng on 127.0.0.1:3142 is used if it is listening

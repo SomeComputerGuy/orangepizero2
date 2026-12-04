@@ -1,0 +1,44 @@
+From 9f3652ce563f8dac40f1e1be3d79fc85ad386191 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 4 Dec 2026 03:35:22 +0000
+Subject: [PATCH] urisourcebin: Read local files 10 s ahead of the decoders
+
+With parse-streams (playbin3, uridecodebin3) a local file's elementary
+streams pass one multiqueue that only covers the interleave: 250 ms
+plus 1.5 times the A/V skew. A read of the file that takes longer
+than that stalls playback.
+
+On an SD card a read waits behind the writes the card already took,
+for 2 to 7 s during a 96 MiB write (Orange Pi Zero2, 13-20 MB/s). A
+4K stream at 3-15 MB/s runs out of coded pictures in well under a
+second and drops frames.
+
+For file:// sources set the queue's minimum interleave to 10 s and
+cap it at 64 MiB per stream, as mpv's readahead does on the same
+board. Network sources keep their buffering setup.
+
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ gst/playback/gsturisourcebin.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/gst/playback/gsturisourcebin.c b/gst/playback/gsturisourcebin.c
+index 8ff2f01..e8a917c 100644
+--- a/gst/playback/gsturisourcebin.c
++++ b/gst/playback/gsturisourcebin.c
+@@ -1247,6 +1247,12 @@ setup_multiqueue (GstURISourceBin * urisrc, ChildSrcPadInfo * info,
+       "max-size-buffers", 0,
+       "low-watermark", urisrc->low_watermark,
+       "high-watermark", urisrc->high_watermark, NULL);
++  /* A read from local storage can wait seconds behind its writes: stay 10 s
++   * (at most 64 MiB per stream) ahead of the decoders */
++  if (gst_uri_has_protocol (urisrc->uri, "file"))
++    g_object_set (info->multiqueue,
++        "min-interleave-time", 10 * GST_SECOND,
++        "max-size-bytes", 64 * 1024 * 1024, NULL);
+   gst_bin_add (GST_BIN_CAST (urisrc), info->multiqueue);
+   gst_element_sync_state_with_parent (info->multiqueue);
+ }
+-- 
+2.55.0
+

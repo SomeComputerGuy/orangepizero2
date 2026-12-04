@@ -1,0 +1,38 @@
+From 0881a00aa44c8318f4e499b4337d8cb98a12a306 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 4 Dec 2026 10:14:47 +0000
+Subject: [PATCH] avcodec/mpeg12dec: double the vectors of skipped full pel B
+ macroblocks
+
+A skipped macroblock of an MPEG-1 B-picture reuses the vectors of the
+previous macroblock. With full_pel_forward_vector or
+full_pel_backward_vector set, these are in full pel units and were
+used as half pel vectors.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ libavcodec/mpeg12dec.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/libavcodec/mpeg12dec.c b/libavcodec/mpeg12dec.c
+index f1ced4fb56..cd76bd8bd2 100644
+--- a/libavcodec/mpeg12dec.c
++++ b/libavcodec/mpeg12dec.c
+@@ -1635,10 +1635,10 @@ static int mpeg_decode_slice(Mpeg12SliceContext *const s, int mb_y,
+                     s->c.field_select[0][0] = (s->c.picture_structure - 1) & 1;
+                 } else {
+                     /* if B type, reuse previous vectors and directions */
+-                    s->c.mv[0][0][0] = s->c.last_mv[0][0][0];
+-                    s->c.mv[0][0][1] = s->c.last_mv[0][0][1];
+-                    s->c.mv[1][0][0] = s->c.last_mv[1][0][0];
+-                    s->c.mv[1][0][1] = s->c.last_mv[1][0][1];
++                    for (i = 0; i < 2; i++) {
++                        s->c.mv[i][0][0] = s->c.last_mv[i][0][0] * (1 << s->c.full_pel[i]);
++                        s->c.mv[i][0][1] = s->c.last_mv[i][0][1] * (1 << s->c.full_pel[i]);
++                    }
+                     s->c.field_select[0][0] = (s->c.picture_structure - 1) & 1;
+                     s->c.field_select[1][0] = (s->c.picture_structure - 1) & 1;
+                 }
+-- 
+2.55.0

@@ -49,7 +49,7 @@ set -euo pipefail
 # --- build recipe begin (this block and the mmdebstrap call below are part of every source's build stamp)
 if [ "${1:-}" = --in-chroot ]; then
   # Runs inside the build chroot (as the unshared root user): fetch, patch, build.
-  src=$2 ver=$3 rev=$4 jobs=$5 pdir_name=${6:-$2} build=${7:-any} debfrom=${8:-}
+  src=$2 ver=$3 rev=$4 jobs=$5 pdir_name=${6:-$2} build=${7:-any} debfrom=${8:-} maint=$9
   export DEBIAN_FRONTEND=noninteractive
   mkdir -p /build/debs && cd /build
   apt-get update -q
@@ -90,7 +90,7 @@ if [ "${1:-}" = --in-chroot ]; then
       echo "    - $(sed -n 's/^Subject: \(\[PATCH[^]]*\] \)\{0,1\}//p' "$p" | head -1)"
     done
     echo
-    echo " -- Arun Iyengar <aiyengar1990@gmail.com>  $(date -R)"
+    echo " -- $maint  $(date -R)"
     echo
     cat debian/changelog
   } > debian/changelog.new
@@ -124,6 +124,7 @@ COMPONENTS="main restricted universe multiverse"
 # this host, so default to /var/tmp (disk, world-traversable for the unshared root).
 export TMPDIR=${OPIZ2_MEDIA_TMPDIR:-/var/tmp}
 JOBS=${MEDIA_JOBS:-10}         # the host is shared; qemu-user runs one CPU per job
+MAINT=${OPIZ2_DEB_MAINT:-Orange Pi Zero2 build <opiz2@localhost>}   # changelog entry author, "Name <address>"
 # Archive version each patch set was made for, and our revision of it
 declare -A VERSION=(
   [ffmpeg]=7:8.1.2-2ubuntu2
@@ -267,7 +268,7 @@ for src in "${SOURCES[@]}"; do
     --customize-hook="copy-in '$UPSTAGE' /tmp" \
     --customize-hook="mv \"\$1/tmp/$(basename "$UPSTAGE")\" \"\$1/tmp/opiz2-upstream\"" \
     "${CCACHE_OPTS[@]}" \
-    --customize-hook="chroot \"\$1\" /bin/bash /tmp/$(basename "$SELF") --in-chroot '$src' '$ver' '$rev' '$JOBS' '${PDIR[$src]}' '${BUILD[$src]:-any}' '${DEBIAN_FROM[$src]:-}'" \
+    --customize-hook="chroot \"\$1\" /bin/bash /tmp/$(basename "$SELF") --in-chroot '$src' '$ver' '$rev' '$JOBS' '${PDIR[$src]}' '${BUILD[$src]:-any}' '${DEBIAN_FROM[$src]:-}' '$MAINT'" \
     --customize-hook="sync-out /build/debs '$w/debs'" \
     "${CCACHE_SYNC[@]}" \
     "$SUITE" /dev/null \

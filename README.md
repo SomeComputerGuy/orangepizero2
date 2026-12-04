@@ -239,10 +239,10 @@ Networking
   2026-12-01, the next image's kernel: MTU 16356 and 9000 lose no frames one direction at a time (TCP 897-981
   Mbit/s, verified UDP), but with both directions at line rate at once the board's transmit runs short (19 frames
   at 16356, 2 at 9000), and at line rate even MTU 1500 loses 37-41 received frames because the board never sends
-  pause frames. With the pause-frame fix (test kernel, 2026-12-01) the board sends and obeys pause frames (a
-  forced receive stall lost 10202 frames before, 0 after), half-duplex back-pressure works and the address
-  filters pass; still failing: MTU 1500 with both directions at line rate loses 33-50 received frames, and
-  100 Mbit/s half duplex counts transmit errors from repeated collisions. Fixes in progress.
+  pause frames. With the fixes on the latest test kernel the board passes everything: MTU 1500 and 16 KB jumbo
+  frames both directions at once with 0 frames lost on the board, pause frames sent and obeyed, address filters
+  and promiscuous mode, half duplex at 100 and 10 Mbit/s, VLAN and QinQ at all frame sizes. Not tested: obeying
+  pause frames received on the wire (the PC's adapter sends none). Not in the build yet.
 - Hardware checksums for frames larger than 1500 bytes: some sizes come out corrupted, so above MTU 1500 the kernel
   computes checksums in software. Not investigated yet.
 - An Ethernet receive fix (a frame spread over several buffers was split when memory allocation failed): the build
@@ -321,6 +321,8 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   dropped frames and the picture right, using 240 MB instead of 590 MB when played on its own. In the full test
   below, run right after mpv played the same clip, it timed out in the decoder (being checked). 10-bit 4K HEVC
   shows the right picture but is still slow.
+  In the build, not yet tested on the board (job queued): kmssink keeps the display's pixel aspect ratio over a
+  mode change.
 - Full video test on the TV (112 cases: GStreamer and three mpv output modes, 1080p and 4K, judged by the camera),
   run 2026-11-26 with the packaged compressed-frame change: 24 of 103 judged cases pass, mostly failing on dropped
   frames. Open: 4K playback at 30 fps and above drops frames or is too slow in every player, mpv's overlay output
@@ -345,6 +347,8 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   in 3 of 10 runs, because mpv's own code is read back from the card; a different SD scheduler did not help
   (2026-12-01). Locking mpv's pages in memory did not stop the page-fault waits (0.04-0.28 s in 5 of 10 runs,
   no dropped frames in that run either way); being investigated.
+  Now in the build, not yet tested on the board (job queued): GStreamer's playbin3 reads a local file 10 s ahead,
+  and mpv locks the pages it used in memory with its own `--mlock` option.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.

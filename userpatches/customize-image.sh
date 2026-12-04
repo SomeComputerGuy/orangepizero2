@@ -49,6 +49,15 @@ elif [ ! -f /boot/armbianEnv.txt ]; then
 	echo "customize-image: no /boot/armbianEnv.txt, watchdog.stop_on_reboot=0 not set" >&2
 fi
 
+# 2b. Out of memory: with 1 GB and zram swap, a process whose working set does not fit makes the kernel
+# evict and refault pages (program text, swap) without end. Reclaim still makes progress, so the OOM killer
+# never runs, systemd no longer gets to the watchdog and the board resets. The multi-gen LRU's thrashing
+# prevention (Documentation/admin-guide/mm/multigen_lru.rst) calls the OOM killer when pages used within
+# the last N ms cannot be kept in memory; 1000 is the value the kernel documentation gives.
+cat > /etc/tmpfiles.d/opiz2-lru-gen-min-ttl.conf <<'CONF'
+w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000
+CONF
+
 # DHCP: one identity (01:<MAC>) for U-Boot (netboot/PXE), kernel ip=dhcp and the OS. With the
 # default DUID client ID, a server that keys leases by client ID (systemd-networkd's) refuses the
 # OS its reserved address for the lease time after any U-Boot DHCP attempt.

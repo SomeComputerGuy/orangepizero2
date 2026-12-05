@@ -1,0 +1,635 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 01:11:49 +0000
+Subject: [PATCH] rusticl,panfrost: OpenCL C generic address space with flat
+ pointers
+
+Bifrost can address work-group local storage (WLS) and thread-local
+storage (TLS) through 64-bit flat addresses made with SEG_ADD, and plain
+LOAD/STORE/ATOM work on them. The Arm OpenCL driver for Mali-G31 uses
+this for generic pointers: casts to generic are SEG_ADD.wls/.tl,
+to_local()/to_private() are range checks against the WLS/TLS window,
+accesses known to be local stay .wls accesses.
+
+Follow the same model:
+
+- pipe_compute_caps::shared_scratch_global_addr: the driver implements
+  load_shared_base_ptr/load_scratch_base_ptr as 64-bit flat addresses
+  that global memory instructions can use. panfrost sets it on v6-v8
+  and the Bifrost compiler emits SEG_ADD.i64 for the two intrinsics.
+- rusticl reports CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT, the
+  __opencl_c_generic_address_space feature and the GenericPointer
+  SPIR-V capability when the device has 64-bit addresses and the cap.
+  Shared, function and generic memory then use 64bit_global: shared and
+  function variables become casts of base + offset, __local kernel
+  arguments get the shared base added, addr_mode_is is lowered to range
+  checks (the local size comes in as a new internal argument), and
+  accesses whose address is base + offset are turned back into shared
+  and scratch accesses.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/panfrost/pan_screen.c     |   7 +
+ src/gallium/frontends/rusticl/api/device.rs   |   4 +-
+ src/gallium/frontends/rusticl/core/device.rs  |  13 +
+ src/gallium/frontends/rusticl/core/kernel.rs  |  90 ++++--
+ .../rusticl/mesa/compiler/clc/spirv.rs        |   8 +
+ src/gallium/frontends/rusticl/rusticl_nir.c   | 261 ++++++++++++++++++
+ src/gallium/frontends/rusticl/rusticl_nir.h   |   5 +
+ src/gallium/include/pipe/p_defines.h          |   7 +
+ .../compiler/bifrost/bifrost_compile.c        |  15 +
+ 9 files changed, 393 insertions(+), 17 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index 629c63daa16..ada107b0e7f 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -632,6 +632,13 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
+ 
+    caps->address_bits = 64;
+ 
++   /* Bifrost reaches work-group local and thread-local storage through
++    * 64-bit addresses formed by SEG_ADD (load_shared_base_ptr,
++    * load_scratch_base_ptr), which ordinary global loads, stores and
++    * atomics accept.
++    */
++   caps->shared_scratch_global_addr = dev->arch >= 6 && dev->arch < 9;
++
+    caps->grid_dimension = 3;
+ 
+    caps->max_grid_size[0] =
+diff --git a/src/gallium/frontends/rusticl/api/device.rs b/src/gallium/frontends/rusticl/api/device.rs
+index 6dea13744f3..a028e5d8e1a 100644
+--- a/src/gallium/frontends/rusticl/api/device.rs
++++ b/src/gallium/frontends/rusticl/api/device.rs
+@@ -92,7 +92,9 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             }
+             CL_DEVICE_EXTENSIONS => v.write::<&str>(&dev.extension_string),
+             CL_DEVICE_EXTENSIONS_WITH_VERSION => v.write::<&[cl_name_version]>(&dev.extensions),
+-            CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT => v.write::<bool>(false),
++            CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT => {
++                v.write::<bool>(dev.generic_address_space_supported())
++            }
+             CL_DEVICE_GLOBAL_MEM_CACHE_TYPE => v.write::<cl_device_mem_cache_type>(CL_NONE),
+             CL_DEVICE_GLOBAL_MEM_CACHE_SIZE => v.write::<cl_ulong>(0),
+             CL_DEVICE_GLOBAL_MEM_CACHELINE_SIZE => v.write::<cl_uint>(0),
+diff --git a/src/gallium/frontends/rusticl/core/device.rs b/src/gallium/frontends/rusticl/core/device.rs
+index ed4e768aace..bf59f77e65e 100644
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -688,6 +688,11 @@ impl DeviceBase {
+             add_ext(1, 0, 0, "cl_khr_fp16");
+         }
+ 
++        if self.generic_address_space_supported() {
++            add_cap(SpvCapability::SpvCapabilityGenericPointer);
++            add_feat(1, 0, 0, "__opencl_c_generic_address_space");
++        }
++
+         if self.fp64_supported() {
+             add_cap(SpvCapability::SpvCapabilityFloat64);
+             add_ext(1, 0, 0, "cl_khr_fp64");
+@@ -869,6 +874,12 @@ impl DeviceBase {
+         self.screen.compute_caps().address_bits
+     }
+ 
++    /// OpenCL generic address space: generic pointers are flat 64-bit addresses, which needs a
++    /// driver that reaches shared and scratch memory through global addresses.
++    pub fn generic_address_space_supported(&self) -> bool {
++        self.address_bits() == 64 && self.screen.compute_caps().shared_scratch_global_addr
++    }
++
+     pub fn const_max_size(&self) -> cl_ulong {
+         min(
+             // Needed to fix the `api min_max_constant_buffer_size` CL CTS test as it can't really
+@@ -1382,6 +1393,7 @@ impl DeviceBase {
+             extended_bit_ops: true,
+             fp16: self.fp16_supported(),
+             fp64: self.fp64_supported(),
++            generic_address_space: self.generic_address_space_supported(),
+             int64: self.int64_supported(),
+             images: self.caps.has_images,
+             images_depth: self.caps.has_depth_images,
+@@ -1445,6 +1457,7 @@ impl DeviceBase {
+             caps: &self.spirv_caps,
+             address_bits: self.address_bits(),
+             float_controls: spirv_float_controls,
++            flat_generic: self.generic_address_space_supported(),
+         }
+     }
+ 
+diff --git a/src/gallium/frontends/rusticl/core/kernel.rs b/src/gallium/frontends/rusticl/core/kernel.rs
+index 860515a8680..bd62c7da79d 100644
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -144,6 +144,7 @@ enum CompiledKernelArgType {
+     WorkDim,
+     WorkGroupOffsets,
+     NumWorkgroups,
++    SharedSize,
+ }
+ 
+ #[derive(Hash, PartialEq, Eq, Clone)]
+@@ -291,6 +292,7 @@ impl CompiledKernelArg {
+                     CompiledKernelArgType::WorkGroupOffsets => blob_write_uint8(blob, 7),
+                     CompiledKernelArgType::NumWorkgroups => blob_write_uint8(blob, 8),
+                     CompiledKernelArgType::GlobalWorkSize => blob_write_uint8(blob, 9),
++                    CompiledKernelArgType::SharedSize => blob_write_uint8(blob, 11),
+                     CompiledKernelArgType::APIArg(idx) => {
+                         blob_write_uint8(blob, 10);
+                         blob_write_uint32(blob, idx as u32)
+@@ -325,6 +327,7 @@ impl CompiledKernelArg {
+                     7 => CompiledKernelArgType::WorkGroupOffsets,
+                     8 => CompiledKernelArgType::NumWorkgroups,
+                     9 => CompiledKernelArgType::GlobalWorkSize,
++                    11 => CompiledKernelArgType::SharedSize,
+                     10 => {
+                         let idx = blob_read_uint32(blob) as usize;
+                         CompiledKernelArgType::APIArg(idx)
+@@ -845,6 +848,10 @@ fn compile_nir_variant(
+             .nir_shader_compiler_options(mesa_shader_stage::MESA_SHADER_COMPUTE)
+     };
+ 
++    // Generic pointers are flat 64-bit addresses: global, shared and function memory are all
++    // lowered to global accesses first, see rusticl_lower_global_to_shared_scratch.
++    let flat_generic = dev.generic_address_space_supported();
++
+     if dev.address_bits() == 64 {
+         address_bits_ptr_type = unsafe { glsl_uint64_t_type() };
+         address_bits_base_type = glsl_base_type::GLSL_TYPE_UINT64;
+@@ -852,7 +859,7 @@ fn compile_nir_variant(
+         // When load/store_global_offset is supported by the backend, we should use the
+         // 64bit_global_32bit_offset format to get the most efficient lowering from
+         // nir_lower_explicit_io.
+-        global_address_format = if nir_options.has_global_offset {
++        global_address_format = if nir_options.has_global_offset && !flat_generic {
+             nir_address_format::nir_address_format_64bit_global_32bit_offset
+         } else {
+             nir_address_format::nir_address_format_64bit_global
+@@ -982,6 +989,17 @@ fn compile_nir_variant(
+         );
+     }
+ 
++    // run-time address space checks of generic pointers need the size of the local memory
++    if flat_generic && unsafe { rusticl_has_mode_checks(nir.get_nir()) } {
++        add_var(
++            nir,
++            &mut lower_state.shared_size_loc,
++            CompiledKernelArgType::SharedSize,
++            unsafe { glsl_uint_type() },
++            c"shared_size",
++        );
++    }
++
+     if nir.reads_sysval(gl_system_value::SYSTEM_VALUE_WORK_DIM) {
+         add_var(
+             nir,
+@@ -1044,22 +1062,58 @@ fn compile_nir_variant(
+         );
+     }
+ 
+-    nir_pass!(
+-        nir,
+-        nir_lower_explicit_io,
+-        nir_variable_mode::nir_var_mem_global | nir_variable_mode::nir_var_mem_constant,
+-        global_address_format,
+-    );
++    if flat_generic {
++        let is_local: Vec<bool> = args
++            .iter()
++            .map(|a| a.kind == KernelArgType::MemLocal)
++            .collect();
++        nir_pass!(
++            nir,
++            rusticl_lower_local_args_to_global,
++            is_local.as_ptr(),
++            is_local.len() as u32,
++        );
++        nir_pass!(nir, rusticl_lower_shared_scratch_vars_to_global);
+ 
+-    nir_pass!(nir, rusticl_lower_intrinsics, &mut lower_state);
+-    nir_pass!(
+-        nir,
+-        nir_lower_explicit_io,
+-        nir_variable_mode::nir_var_mem_shared
+-            | nir_variable_mode::nir_var_function_temp
+-            | nir_variable_mode::nir_var_uniform,
+-        shared_address_format,
+-    );
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_mem_global
++                | nir_variable_mode::nir_var_mem_constant
++                | nir_variable_mode::nir_var_mem_shared
++                | nir_variable_mode::nir_var_function_temp
++                | nir_variable_mode::nir_var_mem_generic,
++            global_address_format,
++        );
++
++        nir_pass!(nir, rusticl_lower_intrinsics, &mut lower_state);
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_uniform,
++            shared_address_format,
++        );
++
++        opt_nir(nir, dev, true);
++        nir_pass!(nir, rusticl_lower_global_to_shared_scratch);
++    } else {
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_mem_global | nir_variable_mode::nir_var_mem_constant,
++            global_address_format,
++        );
++
++        nir_pass!(nir, rusticl_lower_intrinsics, &mut lower_state);
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_mem_shared
++                | nir_variable_mode::nir_var_function_temp
++                | nir_variable_mode::nir_var_uniform,
++            shared_address_format,
++        );
++    }
+ 
+     if nir_options.lower_int64_options.0 != 0 && !nir_options.late_lower_int64 {
+         nir_pass!(nir, nir_lower_int64);
+@@ -1938,6 +1992,10 @@ impl Kernel {
+                     CompiledKernelArgType::WorkDim => {
+                         exec_builder.add_values(&[work_dim as u8; 1]);
+                     }
++                    CompiledKernelArgType::SharedSize => {
++                        // all API arguments come first, so this is the final size
++                        exec_builder.add_values(&(variable_local_size as u32).to_ne_bytes());
++                    }
+                     CompiledKernelArgType::NumWorkgroups => {
+                         let grid = [grid[0] as u32, grid[1] as u32, grid[2] as u32];
+                         exec_builder.add_values(unsafe { as_byte_slice(&grid) });
+diff --git a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+index c11b6d43504..669fb00ea39 100644
+--- a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
++++ b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+@@ -100,6 +100,9 @@ pub struct SPIRVToNirOptions<'a> {
+     pub caps: &'a spirv_capabilities,
+     pub address_bits: u32,
+     pub float_controls: float_controls,
++    /// Generic pointers as flat 64-bit global addresses: shared and function memory pointers are
++    /// global addresses as well (see `pipe_compute_caps::shared_scratch_global_addr`).
++    pub flat_generic: bool,
+ }
+ 
+ impl SPIRVBin {
+@@ -303,6 +306,11 @@ impl SPIRVBin {
+         if options.address_bits == 32 {
+             global_addr_format = nir_address_format::nir_address_format_32bit_global;
+             offset_addr_format = nir_address_format::nir_address_format_32bit_offset;
++        } else if options.flat_generic {
++            // A generic pointer is a cast of a pointer of any other address space, so all of
++            // them have to share one address format.
++            global_addr_format = nir_address_format::nir_address_format_64bit_global;
++            offset_addr_format = nir_address_format::nir_address_format_64bit_global;
+         } else {
+             global_addr_format = nir_address_format::nir_address_format_64bit_global;
+             offset_addr_format = nir_address_format::nir_address_format_32bit_offset_as_64bit;
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.c b/src/gallium/frontends/rusticl/rusticl_nir.c
+index 11d74749f89..049528adf4a 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -81,6 +81,29 @@ rusticl_lower_intrinsics_instr(
+         return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->const_buf_loc));
+     case nir_intrinsic_load_printf_buffer_address:
+         return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->printf_buf_loc));
++    case nir_intrinsic_addr_mode_is: {
++        /* Flat generic pointers: shared and scratch memory are windows of the 64-bit address
++         * space starting at load_shared_base_ptr / load_scratch_base_ptr. */
++        nir_variable_mode mode = nir_intrinsic_memory_modes(intrins);
++        nir_def *addr = intrins->src[0].ssa;
++        nir_variable *size_var =
++            nir_find_variable_with_location(b->shader, nir_var_uniform, state->shared_size_loc);
++        assert(size_var);
++
++        nir_def *shared_size = nir_u2u64(b, nir_load_var(b, size_var));
++        nir_def *in_shared =
++            nir_ult(b, nir_isub(b, addr, nir_load_shared_base_ptr(b, 1, 64)), shared_size);
++        nir_def *in_scratch =
++            nir_ult(b, nir_isub(b, addr, nir_load_scratch_base_ptr(b, 1, 64, 1)),
++                    nir_imm_int64(b, b->shader->scratch_size));
++
++        if (mode & nir_var_mem_shared)
++            return in_shared;
++        if (mode & (nir_var_function_temp | nir_var_shader_temp))
++            return in_scratch;
++        assert(mode & nir_var_mem_global);
++        return nir_inot(b, nir_ior(b, in_shared, in_scratch));
++    }
+     case nir_intrinsic_load_work_dim:
+         assert(nir_find_variable_with_location(b->shader, nir_var_uniform, state->work_dim_loc));
+         return nir_u2uN(b, nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->work_dim_loc)),
+@@ -205,3 +228,241 @@ rusticl_insert_libclc_config(nir_shader *shader)
+ 
+     return true;
+ }
++
++static bool
++has_mode_check(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   bool *found = data;
++   if (intr->intrinsic == nir_intrinsic_deref_mode_is ||
++       intr->intrinsic == nir_intrinsic_addr_mode_is)
++      *found = true;
++   return false;
++}
++
++/* Whether the shader checks the address space of a generic pointer at run time
++ * (to_global/to_local/to_private, OpGenericCastToPtrExplicit).
++ */
++bool
++rusticl_has_mode_checks(nir_shader *nir)
++{
++   bool found = false;
++   nir_shader_intrinsics_pass(nir, has_mode_check, nir_metadata_all, &found);
++   return found;
++}
++
++struct local_args {
++   const bool *is_local;
++   unsigned count;
++};
++
++static bool
++lower_local_arg(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct local_args *la = data;
++   if (intr->intrinsic != nir_intrinsic_load_deref)
++      return false;
++
++   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++   if (deref->deref_type != nir_deref_type_var ||
++       deref->var->data.mode != nir_var_uniform)
++      return false;
++
++   int loc = deref->var->data.location;
++   if (loc < 0 || loc >= (int)la->count || !la->is_local[loc])
++      return false;
++
++   assert(intr->def.num_components == 1 && intr->def.bit_size == 64);
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_def *addr = nir_iadd(b, nir_load_shared_base_ptr(b, 1, 64), &intr->def);
++   nir_def_rewrite_uses_after(&intr->def, addr);
++   return true;
++}
++
++/* With flat generic pointers a __local pointer is a 64-bit address, but the
++ * value of a __local kernel argument is an offset into the work-group's local
++ * memory: add the base address of that memory to it.
++ */
++bool
++rusticl_lower_local_args_to_global(nir_shader *nir, const bool *is_local, unsigned count)
++{
++   struct local_args la = { is_local, count };
++   return nir_shader_intrinsics_pass(nir, lower_local_arg, nir_metadata_control_flow, &la);
++}
++
++/* If addr is base_op + offset (through a chain of scalar iadds), build and
++ * return the offset, otherwise return NULL without building anything.
++ */
++static nir_def *
++strip_base(nir_builder *b, nir_def *addr, nir_intrinsic_op base_op, unsigned depth)
++{
++   if (depth > 16 || addr->num_components != 1)
++      return NULL;
++
++   nir_instr *instr = nir_def_instr(addr);
++   if (instr->type == nir_instr_type_intrinsic &&
++       nir_instr_as_intrinsic(instr)->intrinsic == base_op)
++      return nir_imm_intN_t(b, 0, addr->bit_size);
++
++   if (instr->type != nir_instr_type_alu)
++      return NULL;
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_iadd)
++      return NULL;
++
++   for (unsigned i = 0; i < 2; i++) {
++      if (alu->src[i].swizzle[0] != 0)
++         continue;
++      nir_def *off = strip_base(b, alu->src[i].src.ssa, base_op, depth + 1);
++      if (off)
++         return nir_iadd(b, off, nir_ssa_for_alu_src(b, alu, 1 - i));
++   }
++
++   return NULL;
++}
++
++static bool
++lower_global_to_shared_scratch(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   unsigned addr_src;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++      addr_src = 0;
++      break;
++   case nir_intrinsic_store_global:
++      addr_src = 1;
++      break;
++   default:
++      return false;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *addr = intr->src[addr_src].ssa;
++   bool shared = true;
++   nir_def *off = strip_base(b, addr, nir_intrinsic_load_shared_base_ptr, 0);
++   if (!off && intr->intrinsic != nir_intrinsic_global_atomic &&
++       intr->intrinsic != nir_intrinsic_global_atomic_swap) {
++      off = strip_base(b, addr, nir_intrinsic_load_scratch_base_ptr, 0);
++      shared = false;
++   }
++   if (!off)
++      return false;
++
++   off = nir_u2u32(b, off);
++   nir_def *res = NULL;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global:
++      if (shared)
++         res = nir_load_shared(b, intr->def.num_components, intr->def.bit_size, off,
++                               .access = nir_intrinsic_access(intr),
++                               .align_mul = nir_intrinsic_align_mul(intr),
++                               .align_offset = nir_intrinsic_align_offset(intr));
++      else
++         res = nir_load_scratch(b, intr->def.num_components, intr->def.bit_size, off,
++                                .access = nir_intrinsic_access(intr),
++                                .align_mul = nir_intrinsic_align_mul(intr),
++                                .align_offset = nir_intrinsic_align_offset(intr));
++      break;
++   case nir_intrinsic_store_global:
++      if (shared)
++         nir_store_shared(b, intr->src[0].ssa, off,
++                          .write_mask = nir_intrinsic_write_mask(intr),
++                          .access = nir_intrinsic_access(intr),
++                          .align_mul = nir_intrinsic_align_mul(intr),
++                          .align_offset = nir_intrinsic_align_offset(intr));
++      else
++         nir_store_scratch(b, intr->src[0].ssa, off,
++                           .write_mask = nir_intrinsic_write_mask(intr),
++                           .align_mul = nir_intrinsic_align_mul(intr),
++                           .align_offset = nir_intrinsic_align_offset(intr));
++      break;
++   case nir_intrinsic_global_atomic:
++      res = nir_shared_atomic(b, intr->def.bit_size, off, intr->src[1].ssa,
++                              .atomic_op = nir_intrinsic_atomic_op(intr));
++      break;
++   case nir_intrinsic_global_atomic_swap:
++      res = nir_shared_atomic_swap(b, intr->def.bit_size, off, intr->src[1].ssa,
++                                   intr->src[2].ssa,
++                                   .atomic_op = nir_intrinsic_atomic_op(intr));
++      break;
++   default:
++      UNREACHABLE("filtered above");
++   }
++
++   if (res)
++      nir_def_rewrite_uses(&intr->def, res);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++/* With flat generic pointers every shared and function memory access is first
++ * lowered to a global access at load_shared_base_ptr/load_scratch_base_ptr +
++ * offset. Turn those whose address space is known back into shared and scratch
++ * accesses; only real generic accesses stay global.
++ */
++bool
++rusticl_lower_global_to_shared_scratch(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, lower_global_to_shared_scratch,
++                                     nir_metadata_control_flow, NULL);
++}
++
++static bool
++lower_var_to_global(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type != nir_instr_type_deref)
++      return false;
++
++   nir_deref_instr *deref = nir_instr_as_deref(instr);
++
++   /* pointers to shared and function memory already hold flat addresses */
++   if (deref->deref_type == nir_deref_type_cast) {
++      if (!(deref->modes & ~(nir_var_mem_shared | nir_var_function_temp))) {
++         deref->modes = nir_var_mem_global;
++         return true;
++      }
++      return false;
++   }
++
++   if (deref->deref_type != nir_deref_type_var)
++      return false;
++
++   nir_variable *var = deref->var;
++   nir_intrinsic_op base_op;
++   if (var->data.mode == nir_var_mem_shared)
++      base_op = nir_intrinsic_load_shared_base_ptr;
++   else if (var->data.mode == nir_var_function_temp)
++      base_op = nir_intrinsic_load_scratch_base_ptr;
++   else
++      return false;
++
++   b->cursor = nir_before_instr(instr);
++   nir_def *base = base_op == nir_intrinsic_load_shared_base_ptr
++                      ? nir_load_shared_base_ptr(b, 1, 64)
++                      : nir_load_scratch_base_ptr(b, 1, 64, 1);
++   nir_def *addr = nir_iadd_imm(b, base, var->data.driver_location);
++
++   /* the local and thread-local storage bases are at least 16-byte aligned */
++   nir_deref_instr *cast =
++      nir_build_deref_cast_with_alignment(b, addr, nir_var_mem_global, deref->type, 0, 16,
++                                          var->data.driver_location % 16);
++   nir_def_replace(&deref->def, &cast->def);
++   return true;
++}
++
++/* With flat generic pointers, shared and function variables are addressed
++ * like global memory at load_shared_base_ptr/load_scratch_base_ptr + their
++ * offset, so that their pointers can be cast to and from generic ones. Run
++ * after nir_lower_vars_to_explicit_types assigned the offsets.
++ */
++bool
++rusticl_lower_shared_scratch_vars_to_global(nir_shader *nir)
++{
++   bool progress = nir_shader_instructions_pass(nir, lower_var_to_global,
++                                                nir_metadata_control_flow, NULL);
++   if (progress)
++      nir_fixup_deref_modes(nir);
++   return progress;
++}
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.h b/src/gallium/frontends/rusticl/rusticl_nir.h
+index 2a737ba7eac..4a1d9d109bd 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -16,8 +16,13 @@ struct rusticl_lower_state {
+     size_t order_arr_loc;
+     size_t work_dim_loc;
+     size_t num_workgroups_loc;
++    size_t shared_size_loc;
+ };
+ 
+ bool rusticl_lower_intrinsics(nir_shader *nir, struct rusticl_lower_state *state);
+ bool rusticl_lower_inputs(nir_shader *nir);
+ bool rusticl_insert_libclc_config(nir_shader *nir);
++bool rusticl_has_mode_checks(nir_shader *nir);
++bool rusticl_lower_shared_scratch_vars_to_global(nir_shader *nir);
++bool rusticl_lower_local_args_to_global(nir_shader *nir, const bool *is_local, unsigned count);
++bool rusticl_lower_global_to_shared_scratch(nir_shader *nir);
+diff --git a/src/gallium/include/pipe/p_defines.h b/src/gallium/include/pipe/p_defines.h
+index 9ad63333b90..5c1bb959c37 100644
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -857,6 +857,13 @@ struct pipe_compute_caps {
+    unsigned max_variable_threads_per_block;
+    uint64_t max_mem_alloc_size;
+    uint64_t max_global_size;
++   /**
++    * Shared and scratch memory can also be accessed through 64-bit global
++    * addresses: the driver implements load_shared_base_ptr and
++    * load_scratch_base_ptr, and global memory intrinsics accept such
++    * addresses.  Frontends use this for OpenCL generic pointers.
++    */
++   bool shared_scratch_global_addr;
+ };
+ 
+ struct pipe_mesh_caps {
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 3e94ff9bd2c..2f1147fb82e 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -1646,6 +1646,21 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+       bi_emit_load(b, instr, BI_SEG_TL, VA_MEMORY_ACCESS_FORCE);
+       break;
+ 
++   case nir_intrinsic_load_shared_base_ptr:
++   case nir_intrinsic_load_scratch_base_ptr: {
++      /* 64-bit address of offset 0 of this work-group's local storage or
++       * this thread's local storage, as used by OpenCL generic pointers.
++       * Global loads, stores and atomics accept these addresses.
++       */
++      assert(b->shader->arch < 9 && instr->def.bit_size == 64);
++      enum bi_seg seg = instr->intrinsic == nir_intrinsic_load_shared_base_ptr
++                           ? BI_SEG_WLS
++                           : BI_SEG_TL;
++      bi_seg_add_i64_to(b, dst, bi_zero(), bi_zero(), false, seg);
++      bi_emit_cached_split(b, dst, 64);
++      break;
++   }
++
+    case nir_intrinsic_store_scratch:
+       bi_emit_store(b, instr, BI_SEG_TL, VA_MEMORY_ACCESS_FORCE);
+       break;

@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 12 Nov 2026 23:04:54 +0000
+Subject: [PATCH] nir,spirv: OpenCL program-scope pointer initializers as
+ relocations
+
+OpenCL 2.0 program-scope variables can be initialized with the address of
+another program-scope variable, also inside aggregates and with an offset
+(`global int *p = &a[1];`, CTS basic progvar_prog_scope_init). clang emits
+these as OpSpecConstantOp access chains and bitcasts of the variable, which
+vtn refused.
+
+A nir_constant can now carry pointer_target: the scalar is then the
+address of that variable plus values[0] bytes. vtn folds OpSpecConstantOp
+casts and access chains of a variable's address into such constants (with
+the OpenCL type layout), accepts them in composite constants and variable
+initializers, and turns them into deref + offset when used in code.
+__constant variables whose address is taken this way, or that hold
+addresses, become CrossWorkgroup variables, so that every address target
+lives in the program-scope buffer the frontend fills in. __constant
+variables are kept like CrossWorkgroup ones even when the entry point does
+not list them (SPIR-V 1.4), since initializers can refer to them; unused
+ones are removed later as before. nir_clone remaps the targets;
+serialization drops them (the frontend resolves them before).
+
+Generated-by: LLM
+---
+ src/compiler/nir/nir.h             |   6 ++
+ src/compiler/nir/nir_clone.c       |  24 +++++
+ src/compiler/nir/nir_serialize.c   |   2 +
+ src/compiler/spirv/spirv_to_nir.c  | 168 +++++++++++++++++++++++++++++
+ src/compiler/spirv/vtn_private.h   |  18 +++-
+ src/compiler/spirv/vtn_variables.c |  40 ++++++-
+ 6 files changed, 253 insertions(+), 5 deletions(-)
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index a31f35e3ac3..0778b154e14 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -464,6 +464,12 @@ struct nir_constant {
+ 
+    /* Array elements / Structure Fields */
+    nir_constant **elements;
++
++   /* OpenCL program-scope variable initializers: when set, this scalar is a
++    * pointer to pointer_target plus values[0] bytes. The frontend fills in the
++    * address once it has placed pointer_target.
++    */
++   nir_variable *pointer_target;
+ };
+ 
+ /**
+diff --git a/src/compiler/nir/nir_clone.c b/src/compiler/nir/nir_clone.c
+index a6dd7528d72..bcaec37afe2 100644
+--- a/src/compiler/nir/nir_clone.c
++++ b/src/compiler/nir/nir_clone.c
+@@ -134,6 +134,7 @@ nir_constant_clone(const nir_constant *c, void *mem_ctx)
+    memcpy(nc->values, c->values, sizeof(nc->values));
+    nc->is_null_constant = c->is_null_constant;
+    nc->num_elements = c->num_elements;
++   nc->pointer_target = c->pointer_target;
+ 
+    if (c->num_elements) {
+       nc->elements = ralloc_array(nc, nir_constant *, c->num_elements);
+@@ -208,6 +209,27 @@ clone_var_list(clone_state *state, struct exec_list *dst,
+    }
+ }
+ 
++static void
++remap_constant_pointer_targets(clone_state *state, nir_constant *c)
++{
++   if (c->pointer_target)
++      c->pointer_target = remap_var(state, c->pointer_target);
++   for (unsigned i = 0; i < c->num_elements; i++)
++      remap_constant_pointer_targets(state, c->elements[i]);
++}
++
++/* Addresses of variables in constant initializers (OpenCL program-scope
++ * variables) point to the variables of the new shader.
++ */
++static void
++remap_var_list_pointer_targets(clone_state *state, struct exec_list *list)
++{
++   foreach_list_typed(nir_variable, var, node, list) {
++      if (var->constant_initializer)
++         remap_constant_pointer_targets(state, var->constant_initializer);
++   }
++}
++
+ static void
+ __clone_src(clone_state *state, void *ninstr_or_if,
+             nir_src *nsrc, const nir_src *src)
+@@ -712,6 +734,7 @@ clone_function_impl(clone_state *state, const nir_function_impl *fi)
+       nfi->preamble = remap_global(state, fi->preamble);
+ 
+    clone_var_list(state, &nfi->locals, &fi->locals);
++   remap_var_list_pointer_targets(state, &nfi->locals);
+ 
+    assert(list_is_empty(&state->phi_srcs));
+ 
+@@ -835,6 +858,7 @@ nir_shader_clone(void *mem_ctx, const nir_shader *s)
+    ns->has_debug_info = s->has_debug_info;
+ 
+    clone_var_list(&state, &ns->variables, &s->variables);
++   remap_var_list_pointer_targets(&state, &ns->variables);
+ 
+    /* Go through and clone functions */
+    foreach_list_typed(nir_function, fxn, node, &s->functions)
+diff --git a/src/compiler/nir/nir_serialize.c b/src/compiler/nir/nir_serialize.c
+index 2d8ef6c1be1..79371089b5a 100644
+--- a/src/compiler/nir/nir_serialize.c
++++ b/src/compiler/nir/nir_serialize.c
+@@ -197,6 +197,8 @@ read_constant(read_ctx *ctx, void *mem_ctx)
+    blob_copy_bytes(ctx->blob, (uint8_t *)c->values, sizeof(c->values));
+    c->is_null_constant = memcmp(c->values, zero_vals, sizeof(c->values)) == 0;
+    c->num_elements = blob_read_uint32(ctx->blob);
++   /* Pointer targets are resolved by the frontend before serialization. */
++   c->pointer_target = NULL;
+ 
+    if (c->num_elements) {
+       c->elements = ralloc_array(c, nir_constant *, c->num_elements);
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index 26d09aee456..3d675738493 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -542,6 +542,17 @@ vtn_const_ssa_value(struct vtn_builder *b, nir_constant *constant,
+                          nir_build_imm(&b->nb, 1, glsl_get_bit_size(element_type),
+                                        constant->values));
+       vtn_set_ssa_value_var(b, val, mat->var);
++   } else if (glsl_type_is_vector_or_scalar(type) &&
++              constant->pointer_target) {
++      /* The address of a variable plus a byte offset (OpenCL) */
++      vtn_fail_if(!glsl_type_is_scalar(type),
++                  "A constant address must be a scalar");
++      nir_deref_instr *deref =
++         nir_build_deref_var(&b->nb, constant->pointer_target);
++      unsigned bit_size = glsl_get_bit_size(val->type);
++      nir_def *addr = nir_u2uN(&b->nb, &deref->def, bit_size);
++      val->def = nir_iadd(&b->nb, addr,
++                          nir_build_imm(&b->nb, 1, bit_size, constant->values));
+    } else if (glsl_type_is_vector_or_scalar(type)) {
+       val->def = nir_build_imm(&b->nb, glsl_get_vector_elements(val->type),
+                                glsl_get_bit_size(val->type),
+@@ -2592,6 +2603,149 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
+    }
+ }
+ 
++/* OpenCL program-scope variables can be initialized with the address of
++ * another variable (plus a byte offset). Such a pointer is a scalar constant
++ * holding the offset, with pointer_target set; the frontend adds the address
++ * of the target once it has placed the variables.
++ */
++nir_constant *
++vtn_pointer_constant(struct vtn_builder *b, const struct vtn_type *type,
++                     nir_variable *target, uint64_t offset)
++{
++   vtn_fail_if(!glsl_type_is_scalar(type->type) ||
++               !glsl_type_is_integer(type->type),
++               "A pointer constant must be a physical pointer or an integer");
++   nir_constant *c = rzalloc(b, nir_constant);
++   c->values[0] = nir_const_value_for_uint(offset,
++                                           glsl_get_bit_size(type->type));
++   c->pointer_target = target;
++
++   /* Program-scope variables share one buffer and one layout in every
++    * kernel of a program: an addressed __constant variable goes there as
++    * well (it stays read-only by the language rules).
++    */
++   if (target && target->data.mode == nir_var_mem_constant)
++      target->data.mode = nir_var_mem_global;
++   return c;
++}
++
++/* Reads the constant pointer w as (target variable, byte offset). target is
++ * NULL for a plain address (NULL pointer or integer).
++ */
++static void
++vtn_get_pointer_constant(struct vtn_builder *b, uint32_t id,
++                         nir_variable **target, uint64_t *offset)
++{
++   struct vtn_value *v = vtn_untyped_value(b, id);
++   switch (v->value_type) {
++   case vtn_value_type_pointer:
++      vtn_fail_if(!v->pointer->var || !v->pointer->var->var ||
++                  v->pointer->deref,
++                  "Constant pointer %u must be the address of a variable", id);
++      *target = v->pointer->var->var;
++      *offset = 0;
++      return;
++   case vtn_value_type_constant:
++      vtn_fail_if(!glsl_type_is_scalar(v->type->type),
++                  "Constant pointer %u must be a scalar", id);
++      *target = v->constant->pointer_target;
++      *offset = nir_const_value_as_uint(v->constant->values[0],
++                                        glsl_get_bit_size(v->type->type));
++      return;
++   case vtn_value_type_undef:
++      *target = NULL;
++      *offset = 0;
++      return;
++   default:
++      vtn_fail("Constant pointer %u must be a variable or a constant", id);
++   }
++}
++
++static uint64_t
++vtn_cl_type_stride(const struct glsl_type *type)
++{
++   unsigned size, align;
++   glsl_get_cl_type_size_align(type, &size, &align);
++   return ALIGN_POT(size, align);
++}
++
++/* OpSpecConstantOp on pointers (OpenCL): casts and access chains of a
++ * variable's address, with the OpenCL layout of the types. Returns false
++ * for opcodes that are not about pointers.
++ */
++static bool
++vtn_handle_pointer_spec_constant_op(struct vtn_builder *b,
++                                    struct vtn_value *val, SpvOp opcode,
++                                    const uint32_t *w, unsigned count)
++{
++   const struct vtn_type *src_type = vtn_get_value_type(b, w[4]);
++   bool is_chain = false, is_ptr_chain = false;
++
++   switch (opcode) {
++   case SpvOpBitcast:
++   case SpvOpConvertPtrToU:
++   case SpvOpConvertUToPtr:
++      /* Only a cast of a variable's address is a relocation. */
++      if (src_type->base_type != vtn_base_type_pointer &&
++          (vtn_untyped_value(b, w[4])->value_type != vtn_value_type_constant ||
++           !vtn_untyped_value(b, w[4])->constant->pointer_target))
++         return false;
++      break;
++   case SpvOpGenericCastToPtr:
++   case SpvOpPtrCastToGeneric:
++      break;
++   case SpvOpPtrAccessChain:
++   case SpvOpInBoundsPtrAccessChain:
++      is_ptr_chain = true;
++      FALLTHROUGH;
++   case SpvOpAccessChain:
++   case SpvOpInBoundsAccessChain:
++      is_chain = true;
++      break;
++   default:
++      return false;
++   }
++
++   nir_variable *target;
++   uint64_t offset;
++   vtn_get_pointer_constant(b, w[4], &target, &offset);
++
++   if (is_chain) {
++      vtn_fail_if(src_type->base_type != vtn_base_type_pointer,
++                  "Base of a constant access chain must be a pointer");
++      const struct glsl_type *type = src_type->pointed->type;
++      unsigned i = 5;
++      if (is_ptr_chain && i < count) {
++         offset += vtn_constant_int(b, w[i]) * vtn_cl_type_stride(type);
++         i++;
++      }
++      for (; i < count; i++) {
++         int64_t idx = vtn_constant_int(b, w[i]);
++         if (glsl_type_is_struct(type)) {
++            unsigned size, align;
++            const struct glsl_type *explicit_type =
++               glsl_get_explicit_type_for_size_align(
++                  type, glsl_get_cl_type_size_align, &size, &align);
++            vtn_fail_if(idx < 0 || idx >= glsl_get_length(type),
++                        "Struct index out of range in a constant chain");
++            offset += glsl_get_struct_field_offset(explicit_type, idx);
++            type = glsl_get_struct_field(type, idx);
++         } else if (glsl_type_is_array_or_matrix(type)) {
++            type = glsl_get_array_element(type);
++            offset += idx * vtn_cl_type_stride(type);
++         } else {
++            vtn_fail_if(!glsl_type_is_vector(type),
++                        "Constant access chain into a scalar");
++            type = glsl_get_scalar_type(type);
++            offset += idx * vtn_cl_type_stride(type);
++         }
++      }
++   }
++
++   val->constant = vtn_pointer_constant(b, val->type, target, offset);
++   return true;
++}
++
+ nir_constant *
+ vtn_null_constant(struct vtn_builder *b, struct vtn_type *type)
+ {
+@@ -2829,6 +2983,17 @@ vtn_handle_constant(struct vtn_builder *b, SpvOp opcode,
+                elems[i] = elem_val->constant;
+                val->is_undef_constant = val->is_undef_constant &&
+                                         elem_val->is_undef_constant;
++            } else if (elem_val->value_type == vtn_value_type_pointer &&
++                       b->options->environment == NIR_SPIRV_OPENCL) {
++               /* The address of a variable (OpenCL program-scope
++                * initializers).
++                */
++               nir_variable *target;
++               uint64_t offset;
++               vtn_get_pointer_constant(b, w[i + 3], &target, &offset);
++               elems[i] = vtn_pointer_constant(b, elem_val->type, target,
++                                               offset);
++               val->is_undef_constant = false;
+             } else {
+                vtn_fail_if(elem_val->value_type != vtn_value_type_undef,
+                            "only constants or undefs allowed for %s",
+@@ -2870,6 +3035,9 @@ vtn_handle_constant(struct vtn_builder *b, SpvOp opcode,
+       nir_const_value u32op = nir_const_value_for_uint(w[3], 32);
+       vtn_foreach_decoration(b, val, spec_constant_decoration_cb, &u32op);
+       SpvOp opcode = u32op.u32;
++      if (b->options->environment == NIR_SPIRV_OPENCL &&
++          vtn_handle_pointer_spec_constant_op(b, val, opcode, w, count))
++         break;
+       switch (opcode) {
+       case SpvOpBitcast: {
+          struct vtn_value *src = &b->values[w[4]];
+diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
+index f2902ce5c05..7d536471fe0 100644
+--- a/src/compiler/spirv/vtn_private.h
++++ b/src/compiler/spirv/vtn_private.h
+@@ -807,12 +807,23 @@ vtn_value(struct vtn_builder *b, uint32_t value_id,
+    return val;
+ }
+ 
++/* An OpenCL constant pointer to a variable (plus an offset), see
++ * vtn_pointer_constant().
++ */
++static inline bool
++vtn_value_is_constant_address(const struct vtn_value *val)
++{
++   return val->value_type == vtn_value_type_constant &&
++          val->constant->pointer_target;
++}
++
+ static inline struct vtn_value *
+ vtn_pointer_value(struct vtn_builder *b, uint32_t value_id)
+ {
+    struct vtn_value *val = vtn_untyped_value(b, value_id);
+    if (unlikely(val->value_type != vtn_value_type_pointer &&
+-                !val->is_null_constant))
++                !val->is_null_constant &&
++                !vtn_value_is_constant_address(val)))
+       _vtn_fail_value_not_pointer(b, value_id);
+    return val;
+ }
+@@ -820,7 +831,7 @@ vtn_pointer_value(struct vtn_builder *b, uint32_t value_id)
+ static inline struct vtn_pointer *
+ vtn_value_to_pointer(struct vtn_builder *b, struct vtn_value *value)
+ {
+-   if (value->is_null_constant) {
++   if (value->is_null_constant || vtn_value_is_constant_address(value)) {
+       vtn_assert(glsl_type_is_vector_or_scalar(value->type->type));
+       nir_def *const_ssa =
+          vtn_const_ssa_value(b, value->constant, value->type->type)->def;
+@@ -1142,6 +1153,9 @@ vtn_value_is_non_uniform(struct vtn_builder *b, struct vtn_value *value)
+ }
+ 
+ nir_constant *vtn_null_constant(struct vtn_builder *b, struct vtn_type *type);
++nir_constant *vtn_pointer_constant(struct vtn_builder *b,
++                                   const struct vtn_type *type,
++                                   nir_variable *target, uint64_t offset);
+ struct vtn_ssa_value *vtn_composite_extract(struct vtn_builder *b, struct vtn_ssa_value *src,
+                                             const uint32_t *indices, unsigned num_indices);
+ struct vtn_ssa_value *vtn_composite_insert(struct vtn_builder *b, struct vtn_ssa_value *src,
+diff --git a/src/compiler/spirv/vtn_variables.c b/src/compiler/spirv/vtn_variables.c
+index 4e8e8a7fed6..dde50fa0f14 100644
+--- a/src/compiler/spirv/vtn_variables.c
++++ b/src/compiler/spirv/vtn_variables.c
+@@ -2144,6 +2144,18 @@ vtn_type_is_ray_query(struct vtn_type *type)
+    return vtn_type_without_array(type)->base_type == vtn_base_type_ray_query;
+ }
+ 
++static bool
++constant_has_pointer_target(const nir_constant *c)
++{
++   if (c->pointer_target)
++      return true;
++   for (unsigned i = 0; i < c->num_elements; i++) {
++      if (constant_has_pointer_target(c->elements[i]))
++         return true;
++   }
++   return false;
++}
++
+ static void
+ vtn_create_variable(struct vtn_builder *b, struct vtn_value *val,
+                     struct vtn_type *ptr_type, struct vtn_type *data_type,
+@@ -2448,12 +2460,31 @@ vtn_create_variable(struct vtn_builder *b, struct vtn_value *val,
+             nir_constant_clone(initializer->constant, b->shader);
+          break;
+       case vtn_value_type_pointer:
+-         var->var->pointer_initializer = initializer->pointer->var->var;
++         if (b->options->environment == NIR_SPIRV_OPENCL) {
++            /* Keep the address in the constant initializer, so that it can
++             * sit anywhere in an initialized aggregate as well.
++             */
++            nir_variable *target = initializer->pointer->var->var;
++            var->var->constant_initializer =
++               vtn_pointer_constant(b, initializer->type, target, 0);
++            ralloc_steal(b->shader, var->var->constant_initializer);
++         } else {
++            var->var->pointer_initializer = initializer->pointer->var->var;
++         }
+          break;
+       default:
+          vtn_fail("SPIR-V variable initializer %u must be constant or pointer",
+                   vtn_id_for_value(b, initializer));
+       }
++
++      /* A __constant variable that holds addresses joins the program-scope
++       * variables, whose addresses the frontend fills in.
++       */
++      if (b->options->environment == NIR_SPIRV_OPENCL &&
++          var->var->data.mode == nir_var_mem_constant &&
++          var->var->constant_initializer &&
++          constant_has_pointer_target(var->var->constant_initializer))
++         var->var->data.mode = nir_var_mem_global;
+    }
+ 
+    if (var->mode == vtn_variable_mode_uniform ||
+@@ -2834,11 +2865,14 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
+        */
+       /* OpenCL program-scope (CrossWorkgroup) variables are kept in every
+        * kernel: the frontend lays all of them out in one buffer of the
+-       * program, the same way for each kernel.
++       * program, the same way for each kernel. __constant variables are kept
++       * as well: program-scope initializers may take their address without
++       * the entry point listing them. Unused ones are removed later.
+        */
+       const bool is_cl_program_var =
+          b->options->environment == NIR_SPIRV_OPENCL &&
+-         storage_class == SpvStorageClassCrossWorkgroup;
++         (storage_class == SpvStorageClassCrossWorkgroup ||
++          storage_class == SpvStorageClassUniformConstant);
+       if (!b->options->create_library && !is_cl_program_var &&
+           (is_io || (b->version >= 0x10400 && is_global))) {
+          if (!bsearch(&w[2], b->interface_ids, b->interface_ids_count, 4, cmp_uint32_t))

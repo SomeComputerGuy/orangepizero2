@@ -1,0 +1,692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 03:57:23 +0000
+Subject: [PATCH] rusticl: OpenCL 2.0 pipes
+
+clCreatePipe makes a buffer with a 16 byte header (write index, read index,
+maximum packets, packet size), the packet ring and one spare packet;
+clGetPipeInfo reports packet size and count. Pipe kernel arguments (PIPE type
+qualifier from the SPIR-V parser) take the buffer address.
+
+vtn handles the pipe instructions without control flow: packet i lives at
+ring[i % max_packets], failed writes go to the spare packet, failed reads keep
+the destination. Reservations become nir_intrinsic_pipe_reserve_{read,write},
+which rusticl lowers after structurizing to a compare-and-swap loop on the own
+index against the other one (once per work-group for the work_group_ forms).
+A kernel only reads or only writes a pipe and kernels do not overlap, so
+commits are no-ops. The Arm blob calls shader subroutines instead; the limits
+match it (16 pipe arguments, 1 active reservation, 1024 byte packets).
+
+Generated-by: LLM
+---
+ src/compiler/clc/clc.h                       |   2 +
+ src/compiler/clc/clc_helpers.cpp             |  18 +++
+ src/compiler/nir/nir_intrinsics.py           |   7 +
+ src/compiler/spirv/spirv_to_nir.c            |  33 +++-
+ src/compiler/spirv/vtn_opencl.c              | 149 +++++++++++++++++++
+ src/compiler/spirv/vtn_private.h             |   2 +
+ src/gallium/frontends/rusticl/api/device.rs  |  12 +-
+ src/gallium/frontends/rusticl/api/memory.rs  |  54 ++++++-
+ src/gallium/frontends/rusticl/core/device.rs |  11 ++
+ src/gallium/frontends/rusticl/core/kernel.rs |  14 ++
+ src/gallium/frontends/rusticl/core/memory.rs |  36 +++++
+ src/gallium/frontends/rusticl/rusticl_nir.c  |  71 +++++++++
+ src/gallium/frontends/rusticl/rusticl_nir.h  |   1 +
+ 13 files changed, 396 insertions(+), 14 deletions(-)
+
+diff --git a/src/compiler/clc/clc.h b/src/compiler/clc/clc.h
+index cd8ec989e70..207f25032b0 100644
+--- a/src/compiler/clc/clc.h
++++ b/src/compiler/clc/clc.h
+@@ -74,6 +74,7 @@ struct clc_optional_features {
+    bool intel_subgroups;
+    bool kernel_clock;
+    bool program_scope_global_variables;
++   bool pipes;
+    /* OpenCL core subgroups */
+    bool subgroups;
+    /* OpenCL extension cl_khr_subgroups, which requires independent forward
+@@ -145,6 +146,7 @@ enum clc_kernel_arg_type_qualifier {
+    CLC_KERNEL_ARG_TYPE_CONST = 1 << 0,
+    CLC_KERNEL_ARG_TYPE_RESTRICT = 1 << 1,
+    CLC_KERNEL_ARG_TYPE_VOLATILE = 1 << 2,
++   CLC_KERNEL_ARG_TYPE_PIPE = 1 << 3,
+ };
+ 
+ enum clc_kernel_arg_access_qualifier {
+diff --git a/src/compiler/clc/clc_helpers.cpp b/src/compiler/clc/clc_helpers.cpp
+index 2047d95510c..0a226339331 100644
+--- a/src/compiler/clc/clc_helpers.cpp
++++ b/src/compiler/clc/clc_helpers.cpp
+@@ -295,6 +295,18 @@ public:
+       }
+    }
+ 
++   void parseTypePipe(const spv_parsed_instruction_t *ins)
++   {
++      uint32_t typeId = ins->words[ins->operands[0].offset];
++
++      for (auto &kernel : kernels) {
++         for (auto &arg : kernel.args) {
++            if (arg.typeId == typeId)
++               arg.typeQualifier |= CLC_KERNEL_ARG_TYPE_PIPE;
++         }
++      }
++   }
++
+    void parseOpString(const spv_parsed_instruction_t *ins)
+    {
+       const spv_parsed_operand_t *op;
+@@ -642,6 +654,9 @@ public:
+       case SpvOpTypePointer:
+          parser->parseTypePointer(ins);
+          break;
++      case SpvOpTypePipe:
++         parser->parseTypePipe(ins);
++         break;
+       case SpvOpTypeImage:
+          parser->parseOpTypeImage(ins);
+          break;
+@@ -990,6 +1005,9 @@ clc_compile_to_llvm_module(LLVMContext &llvm_ctx,
+    if (args->features.atomic_scope_all_devices) {
+       c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_atomic_scope_all_devices");
+    }
++   if (args->features.pipes) {
++      c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_pipes");
++   }
+    if (args->features.program_scope_global_variables) {
+       c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_program_scope_global_variables");
+    }
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index d2da1277639..649ea3d0b2b 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -666,6 +666,13 @@ intrinsic("workgroup_exclusive_scan", src_comp=[1], dest_comp=1, bit_sizes=src0,
+           indices=[REDUCTION_OP])
+ intrinsic("workgroup_broadcast", src_comp=[1, 3], dest_comp=1, bit_sizes=src0)
+ 
++# OpenCL pipes (the frontend lowers these): reserve src[1] packets of the pipe at
++# global address src[0] for reading or writing, by every invocation or once per
++# work-group (EXECUTION_SCOPE). The result packs the first packet index (low
++# 32 bits) and a valid flag (high 32 bits).
++intrinsic("pipe_reserve_read", src_comp=[1, 1], dest_comp=1, indices=[EXECUTION_SCOPE], bit_sizes=[64])
++intrinsic("pipe_reserve_write", src_comp=[1, 1], dest_comp=1, indices=[EXECUTION_SCOPE], bit_sizes=[64])
++
+ # AMD shader ballot operations
+ intrinsic("quad_swizzle_amd", src_comp=[0], dest_comp=0, bit_sizes=src0,
+           indices=[SWIZZLE_MASK, FETCH_INACTIVE],
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index a60771ceb64..a6dde1a19f1 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -109,6 +109,7 @@ static const struct spirv_capabilities implemented_capabilities = {
+    .GroupNonUniformShuffleRelative = true,
+    .GroupNonUniformVote = true,
+    .Groups = true,
++   .Pipes = true,
+    .GroupUniformArithmeticKHR = true,
+    .Image1D = true,
+    .ImageBasic = true,
+@@ -2559,10 +2560,20 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
+       break;
+    }
+ 
+-   case SpvOpTypeDeviceEvent:
++   case SpvOpTypePipe:
++      /* OpenCL pipe: the global address of the pipe buffer (vtn_handle_pipe) */
++      val->type->base_type = vtn_base_type_scalar;
++      val->type->type = glsl_uint64_t_type();
++      break;
++
+    case SpvOpTypeReserveId:
++      /* first packet index | valid << 32 (nir_intrinsic_pipe_reserve_*) */
++      val->type->base_type = vtn_base_type_scalar;
++      val->type->type = glsl_uint64_t_type();
++      break;
++
++   case SpvOpTypeDeviceEvent:
+    case SpvOpTypeQueue:
+-   case SpvOpTypePipe:
+    default:
+       vtn_fail_with_opcode("Unhandled opcode", opcode);
+    }
+@@ -7533,6 +7544,24 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
+       vtn_handle_opencl_core_instruction(b, opcode, w, count);
+       break;
+ 
++   case SpvOpReadPipe:
++   case SpvOpWritePipe:
++   case SpvOpReservedReadPipe:
++   case SpvOpReservedWritePipe:
++   case SpvOpReserveReadPipePackets:
++   case SpvOpReserveWritePipePackets:
++   case SpvOpCommitReadPipe:
++   case SpvOpCommitWritePipe:
++   case SpvOpIsValidReserveId:
++   case SpvOpGetNumPipePackets:
++   case SpvOpGetMaxPipePackets:
++   case SpvOpGroupReserveReadPipePackets:
++   case SpvOpGroupReserveWritePipePackets:
++   case SpvOpGroupCommitReadPipe:
++   case SpvOpGroupCommitWritePipe:
++      vtn_handle_pipe(b, opcode, w, count);
++      break;
++
+    case SpvOpWritePackedPrimitiveIndices4x8NV:
+       vtn_handle_write_packed_primitive_indices(b, opcode, w, count);
+       break;
+diff --git a/src/compiler/spirv/vtn_opencl.c b/src/compiler/spirv/vtn_opencl.c
+index be83013c41c..fbfc1bf3eb1 100644
+--- a/src/compiler/spirv/vtn_opencl.c
++++ b/src/compiler/spirv/vtn_opencl.c
+@@ -1324,3 +1324,152 @@ vtn_handle_opencl_core_instruction(struct vtn_builder *b, SpvOp opcode,
+    }
+    return true;
+ }
++
++/* OpenCL 2.0 pipes. A pipe is the global address of a buffer:
++ *
++ *   uint32 write_index, read_index, max_packets, packet_size;
++ *   packet ring[max_packets];
++ *   packet spare;    (target of failed writes)
++ *
++ * The indices only grow; packet i lives at ring[i % max_packets]. A kernel
++ * only reads or only writes a given pipe, and kernels on a queue do not
++ * overlap here, so reserving is a compare-and-swap on one index against the
++ * other one (nir_intrinsic_pipe_reserve_*, lowered by the frontend after
++ * structurizing) and commits have nothing to do. Copying packets needs no
++ * control flow: a failed write goes to the spare packet, a failed read keeps
++ * the old contents of the destination.
++ */
++#define VTN_PIPE_HEADER 16
++
++static nir_def *
++vtn_pipe_load_u32(nir_builder *b, nir_def *pipe, unsigned offset)
++{
++   return nir_load_global(b, 1, 32, nir_iadd_imm(b, pipe, offset),
++                          .align_mul = 4,
++                          .access = ACCESS_COHERENT | ACCESS_VOLATILE);
++}
++
++static void
++vtn_pipe_copy(struct vtn_builder *b, nir_def *pipe, nir_def *index,
++              nir_def *ok, uint32_t ptr_id, unsigned size, unsigned align,
++              bool write)
++{
++   nir_builder *nb = &b->nb;
++   nir_def *max = vtn_pipe_load_u32(nb, pipe, 8);
++   nir_def *slot = nir_imul_imm(nb, nir_umod(nb, index, max), size);
++   if (write)
++      slot = nir_bcsel(nb, ok, slot, nir_imul_imm(nb, max, size));
++   nir_def *addr = nir_iadd(nb, nir_iadd_imm(nb, pipe, VTN_PIPE_HEADER),
++                            nir_u2u64(nb, slot));
++
++   unsigned chunk = 4;
++   while (chunk > 1 && (size % chunk || align % chunk))
++      chunk /= 2;
++   const struct glsl_type *type = glsl_uintN_t_type(chunk * 8);
++
++   struct vtn_pointer *ptr = vtn_value(b, ptr_id, vtn_value_type_pointer)->pointer;
++   nir_deref_instr *user = vtn_pointer_to_deref(b, ptr);
++   nir_deref_instr *user_cast =
++      nir_build_deref_cast_with_alignment(nb, &user->def, user->modes, type,
++                                          chunk, chunk, 0);
++   nir_deref_instr *ring_cast =
++      nir_build_deref_cast_with_alignment(nb, addr, nir_var_mem_global, type,
++                                          chunk, chunk, 0);
++
++   for (unsigned i = 0; i < size / chunk; i++) {
++      nir_deref_instr *u = nir_build_deref_ptr_as_array(nb, user_cast, nir_imm_int64(nb, i));
++      nir_deref_instr *r = nir_build_deref_ptr_as_array(nb, ring_cast, nir_imm_int64(nb, i));
++      if (write) {
++         nir_store_deref(nb, r, nir_load_deref(nb, u), 1);
++      } else {
++         nir_def *v = nir_load_deref(nb, r);
++         nir_store_deref(nb, u, nir_bcsel(nb, ok, v, nir_load_deref(nb, u)), 1);
++      }
++   }
++}
++
++static nir_def *
++vtn_pipe_reserve(struct vtn_builder *b, nir_def *pipe, nir_def *num,
++                 mesa_scope scope, bool write)
++{
++   nir_builder *nb = &b->nb;
++   num = nir_u2u32(nb, num);
++   return write ? nir_pipe_reserve_write(nb, pipe, num, .execution_scope = scope)
++                : nir_pipe_reserve_read(nb, pipe, num, .execution_scope = scope);
++}
++
++void
++vtn_handle_pipe(struct vtn_builder *b, SpvOp opcode,
++                const uint32_t *w, unsigned count)
++{
++   nir_builder *nb = &b->nb;
++   nir_def *res = NULL;
++
++   switch (opcode) {
++   case SpvOpReadPipe:
++   case SpvOpWritePipe: {
++      const bool write = opcode == SpvOpWritePipe;
++      nir_def *pipe = vtn_get_nir_ssa(b, w[3]);
++      nir_def *r = vtn_pipe_reserve(b, pipe, nir_imm_int(nb, 1), SCOPE_INVOCATION, write);
++      nir_def *ok = nir_ine_imm(nb, nir_unpack_64_2x32_split_y(nb, r), 0);
++      vtn_pipe_copy(b, pipe, nir_unpack_64_2x32_split_x(nb, r), ok, w[4],
++                    vtn_constant_uint(b, w[5]), vtn_constant_uint(b, w[6]), write);
++      res = nir_bcsel(nb, ok, nir_imm_int(nb, 0), nir_imm_int(nb, -1));
++      break;
++   }
++
++   case SpvOpReservedReadPipe:
++   case SpvOpReservedWritePipe: {
++      const bool write = opcode == SpvOpReservedWritePipe;
++      nir_def *pipe = vtn_get_nir_ssa(b, w[3]);
++      nir_def *r = vtn_get_nir_ssa(b, w[4]);
++      nir_def *ok = nir_ine_imm(nb, nir_unpack_64_2x32_split_y(nb, r), 0);
++      nir_def *index = nir_iadd(nb, nir_unpack_64_2x32_split_x(nb, r),
++                                nir_u2u32(nb, vtn_get_nir_ssa(b, w[5])));
++      vtn_pipe_copy(b, pipe, index, ok, w[6],
++                    vtn_constant_uint(b, w[7]), vtn_constant_uint(b, w[8]), write);
++      res = nir_bcsel(nb, ok, nir_imm_int(nb, 0), nir_imm_int(nb, -1));
++      break;
++   }
++
++   case SpvOpReserveReadPipePackets:
++   case SpvOpReserveWritePipePackets:
++      res = vtn_pipe_reserve(b, vtn_get_nir_ssa(b, w[3]), vtn_get_nir_ssa(b, w[4]),
++                             SCOPE_INVOCATION, opcode == SpvOpReserveWritePipePackets);
++      break;
++
++   case SpvOpGroupReserveReadPipePackets:
++   case SpvOpGroupReserveWritePipePackets:
++      vtn_fail_if(vtn_constant_uint(b, w[3]) != SpvScopeWorkgroup,
++                  "only work-group scope pipe reservations are supported");
++      res = vtn_pipe_reserve(b, vtn_get_nir_ssa(b, w[4]), vtn_get_nir_ssa(b, w[5]),
++                             SCOPE_WORKGROUP, opcode == SpvOpGroupReserveWritePipePackets);
++      break;
++
++   case SpvOpCommitReadPipe:
++   case SpvOpCommitWritePipe:
++   case SpvOpGroupCommitReadPipe:
++   case SpvOpGroupCommitWritePipe:
++      /* packets are visible to the next kernel anyway */
++      return;
++
++   case SpvOpIsValidReserveId:
++      res = nir_ine_imm(nb, nir_unpack_64_2x32_split_y(nb, vtn_get_nir_ssa(b, w[3])), 0);
++      break;
++
++   case SpvOpGetNumPipePackets: {
++      nir_def *pipe = vtn_get_nir_ssa(b, w[3]);
++      res = nir_isub(nb, vtn_pipe_load_u32(nb, pipe, 0), vtn_pipe_load_u32(nb, pipe, 4));
++      break;
++   }
++
++   case SpvOpGetMaxPipePackets:
++      res = vtn_pipe_load_u32(nb, vtn_get_nir_ssa(b, w[3]), 8);
++      break;
++
++   default:
++      UNREACHABLE("not a pipe instruction");
++   }
++
++   vtn_push_nir_ssa(b, w[2], res);
++}
+diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
+index e2895d10222..f2902ce5c05 100644
+--- a/src/compiler/spirv/vtn_private.h
++++ b/src/compiler/spirv/vtn_private.h
+@@ -1014,6 +1014,8 @@ bool vtn_handle_glsl450_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+ 
+ bool vtn_handle_opencl_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+                                    const uint32_t *words, unsigned count);
++void vtn_handle_pipe(struct vtn_builder *b, SpvOp opcode,
++                     const uint32_t *w, unsigned count);
+ bool vtn_handle_opencl_core_instruction(struct vtn_builder *b, SpvOp opcode,
+                                         const uint32_t *w, unsigned count);
+ 
+diff --git a/src/gallium/frontends/rusticl/api/device.rs b/src/gallium/frontends/rusticl/api/device.rs
+index afcaaab2821..05dd616e912 100644
+--- a/src/gallium/frontends/rusticl/api/device.rs
++++ b/src/gallium/frontends/rusticl/api/device.rs
+@@ -211,7 +211,7 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             CL_DEVICE_MAX_ON_DEVICE_EVENTS => v.write::<cl_uint>(0),
+             CL_DEVICE_MAX_ON_DEVICE_QUEUES => v.write::<cl_uint>(0),
+             CL_DEVICE_MAX_PARAMETER_SIZE => v.write::<usize>(dev.param_max_size()),
+-            CL_DEVICE_MAX_PIPE_ARGS => v.write::<cl_uint>(0),
++            CL_DEVICE_MAX_PIPE_ARGS => v.write::<cl_uint>(if dev.pipes_supported() { 16 } else { 0 }),
+             CL_DEVICE_MAX_READ_IMAGE_ARGS => v.write::<cl_uint>(dev.caps.max_read_images),
+             CL_DEVICE_MAX_READ_WRITE_IMAGE_ARGS => v.write::<cl_uint>(if dev.caps.has_rw_images {
+                 dev.caps.max_write_images
+@@ -261,9 +261,13 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             CL_DEVICE_PCI_BUS_INFO_KHR => {
+                 v.write::<cl_device_pci_bus_info_khr>(dev.pci_info().ok_or(CL_INVALID_VALUE)?)
+             }
+-            CL_DEVICE_PIPE_MAX_ACTIVE_RESERVATIONS => v.write::<cl_uint>(0),
+-            CL_DEVICE_PIPE_MAX_PACKET_SIZE => v.write::<cl_uint>(0),
+-            CL_DEVICE_PIPE_SUPPORT => v.write::<bool>(false),
++            CL_DEVICE_PIPE_MAX_ACTIVE_RESERVATIONS => {
++                v.write::<cl_uint>(dev.pipes_supported().into())
++            }
++            CL_DEVICE_PIPE_MAX_PACKET_SIZE => {
++                v.write::<cl_uint>(if dev.pipes_supported() { 1024 } else { 0 })
++            }
++            CL_DEVICE_PIPE_SUPPORT => v.write::<bool>(dev.pipes_supported()),
+             CL_DEVICE_PLATFORM => v.write::<cl_platform_id>(Platform::get().as_ptr()),
+             CL_DEVICE_PREFERRED_GLOBAL_ATOMIC_ALIGNMENT => v.write::<cl_uint>(0),
+             CL_DEVICE_PREFERRED_INTEROP_USER_SYNC => v.write::<bool>(true),
+diff --git a/src/gallium/frontends/rusticl/api/memory.rs b/src/gallium/frontends/rusticl/api/memory.rs
+index c9b78105b83..3b0c5694fa8 100644
+--- a/src/gallium/frontends/rusticl/api/memory.rs
++++ b/src/gallium/frontends/rusticl/api/memory.rs
+@@ -2507,9 +2507,17 @@ fn enqueue_migrate_mem_objects(
+ 
+ #[cl_info_entrypoint(clGetPipeInfo)]
+ unsafe impl CLInfo<cl_pipe_info> for cl_mem {
+-    fn query(&self, _q: cl_pipe_info, _v: CLInfoValue) -> CLResult<CLInfoRes> {
++    fn query(&self, q: cl_pipe_info, v: CLInfoValue) -> CLResult<CLInfoRes> {
+         // CL_INVALID_MEM_OBJECT if pipe is a not a valid pipe object.
+-        Err(CL_INVALID_MEM_OBJECT)
++        let [packet_size, max_packets] = Buffer::ref_from_raw(*self)?
++            .pipe
++            .ok_or(CL_INVALID_MEM_OBJECT)?;
++        match q.0 {
++            CL_PIPE_PACKET_SIZE => v.write::<cl_uint>(packet_size),
++            CL_PIPE_MAX_PACKETS => v.write::<cl_uint>(max_packets),
++            CL_PIPE_PROPERTIES => v.write::<&[cl_pipe_properties]>(&[]),
++            _ => Err(CL_INVALID_VALUE),
++        }
+     }
+ }
+ 
+@@ -3169,13 +3177,43 @@ fn enqueue_svm_migrate_mem(
+ 
+ #[cl_entrypoint(clCreatePipe)]
+ fn create_pipe(
+-    _context: cl_context,
+-    _flags: cl_mem_flags,
+-    _pipe_packet_size: cl_uint,
+-    _pipe_max_packets: cl_uint,
+-    _properties: *const cl_pipe_properties,
++    context: cl_context,
++    flags: cl_mem_flags,
++    pipe_packet_size: cl_uint,
++    pipe_max_packets: cl_uint,
++    properties: *const cl_pipe_properties,
+ ) -> CLResult<cl_mem> {
+-    Err(CL_INVALID_OPERATION)
++    let c = Context::arc_from_raw(context)?;
++
++    // CL_INVALID_OPERATION if no devices in context support pipes.
++    if !c.devs.iter().any(|d| d.pipes_supported()) {
++        return Err(CL_INVALID_OPERATION);
++    }
++
++    // CL_INVALID_VALUE if values specified in flags are not as defined above (0 means
++    // CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS).
++    let flags = if flags == 0 {
++        (CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS) as cl_mem_flags
++    } else {
++        flags
++    };
++    if flags & !(CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS) as cl_mem_flags != 0 {
++        return Err(CL_INVALID_VALUE);
++    }
++
++    // CL_INVALID_VALUE if properties is not NULL (no properties are defined).
++    // SAFETY: properties is NULL or points to a list terminated by 0.
++    if !properties.is_null() && unsafe { *properties } != 0 {
++        return Err(CL_INVALID_VALUE);
++    }
++
++    // CL_INVALID_PIPE_SIZE if pipe_packet_size is 0 or larger than CL_DEVICE_PIPE_MAX_PACKET_SIZE
++    // of all devices in context, or if pipe_max_packets is 0.
++    if pipe_packet_size == 0 || pipe_packet_size > 1024 || pipe_max_packets == 0 {
++        return Err(CL_INVALID_PIPE_SIZE);
++    }
++
++    Ok(MemBase::new_pipe(c, flags, pipe_packet_size, pipe_max_packets)?.into_cl())
+ }
+ 
+ #[cl_info_entrypoint(clGetGLTextureInfo)]
+diff --git a/src/gallium/frontends/rusticl/core/device.rs b/src/gallium/frontends/rusticl/core/device.rs
+index 268f93527c0..ea9cbb76ed8 100644
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -701,6 +701,11 @@ impl DeviceBase {
+ 
+         add_feat(1, 0, 0, "__opencl_c_program_scope_global_variables");
+ 
++        if self.pipes_supported() {
++            add_cap(SpvCapability::SpvCapabilityPipes);
++            add_feat(1, 0, 0, "__opencl_c_pipes");
++        }
++
+         if self.wg_collectives_supported() {
+             add_cap(SpvCapability::SpvCapabilityGroups);
+             add_feat(1, 0, 0, "__opencl_c_work_group_collective_functions");
+@@ -907,6 +912,11 @@ impl DeviceBase {
+         64 * 1024
+     }
+ 
++    /// OpenCL 2.0 pipes (vtn_handle_pipe, rusticl_lower_pipes)
++    pub fn pipes_supported(&self) -> bool {
++        true
++    }
++
+     pub fn wg_collectives_supported(&self) -> bool {
+         true
+     }
+@@ -1427,6 +1437,7 @@ impl DeviceBase {
+             atomic_scope_all_devices: true,
+             extended_bit_ops: true,
+             program_scope_global_variables: true,
++            pipes: self.pipes_supported(),
+             fp16: self.fp16_supported(),
+             fp64: self.fp64_supported(),
+             generic_address_space: self.generic_address_space_supported(),
+diff --git a/src/gallium/frontends/rusticl/core/kernel.rs b/src/gallium/frontends/rusticl/core/kernel.rs
+index d75bfd1c8a5..1122094790d 100644
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -170,6 +170,13 @@ impl KernelArg {
+         for (i, s) in spirv.iter().enumerate() {
+             let nir = nir_arg_map.get(&(i as i32)).unwrap();
+             let kind = match s.address_qualifier {
++                clc_kernel_arg_address_qualifier::CLC_KERNEL_ARG_ADDRESS_PRIVATE
++                    if s.type_qualifier & clc_kernel_arg_type_qualifier::CLC_KERNEL_ARG_TYPE_PIPE
++                        != clc_kernel_arg_type_qualifier(0) =>
++                {
++                    // a pipe is passed as the address of its buffer
++                    KernelArgType::MemGlobal
++                }
+                 clc_kernel_arg_address_qualifier::CLC_KERNEL_ARG_ADDRESS_PRIVATE => {
+                     if unsafe { glsl_type_is_sampler(nir.type_) } {
+                         KernelArgType::Sampler
+@@ -784,6 +791,9 @@ fn compile_nir_to_args(
+             dev.max_threads_per_block() as u32
+         );
+     }
++    if dev.pipes_supported() {
++        nir_pass!(nir, rusticl_lower_pipes);
++    }
+ 
+     let printf_opts = nir_lower_printf_options {
+         max_buffer_size: dev.printf_buffer_size() as u32,
+@@ -2319,6 +2329,10 @@ impl Kernel {
+             res |= CL_KERNEL_ARG_TYPE_VOLATILE;
+         }
+ 
++        if tq & clc_kernel_arg_type_qualifier::CLC_KERNEL_ARG_TYPE_PIPE != zero {
++            res |= CL_KERNEL_ARG_TYPE_PIPE;
++        }
++
+         res.into()
+     }
+ 
+diff --git a/src/gallium/frontends/rusticl/core/memory.rs b/src/gallium/frontends/rusticl/core/memory.rs
+index 4e4463020d1..0d80a6402db 100644
+--- a/src/gallium/frontends/rusticl/core/memory.rs
++++ b/src/gallium/frontends/rusticl/core/memory.rs
+@@ -637,6 +637,8 @@ pub struct MemBase {
+ 
+ pub struct Buffer {
+     base: MemBase,
++    /// a pipe (CL_MEM_OBJECT_PIPE): packet size and maximum number of packets
++    pub pipe: Option<[cl_uint; 2]>,
+     address: Option<HashMap<&'static Device, NonZeroU64>>,
+     maps: Mutex<TrackedPointers<usize, Mapping<BufferMapping>>>,
+ }
+@@ -902,6 +904,7 @@ impl MemBase {
+                 cbs: Mutex::new(Vec::new()),
+                 alloc: alloc,
+             },
++            pipe: None,
+             address: addresses,
+             maps: Mutex::new(TrackedPointers::new()),
+         });
+@@ -913,6 +916,37 @@ impl MemBase {
+         Ok(buffer)
+     }
+ 
++    /// An OpenCL pipe: a buffer with the layout of vtn_handle_pipe (16 byte header: write index,
++    /// read index, maximum packets, packet size; the packets; one spare packet)
++    pub fn new_pipe(
++        context: Arc<Context>,
++        flags: cl_mem_flags,
++        packet_size: cl_uint,
++        max_packets: cl_uint,
++    ) -> CLResult<Arc<Buffer>> {
++        let size = (max_packets as usize + 1)
++            .checked_mul(packet_size as usize)
++            .and_then(|s| s.checked_add(16))
++            .ok_or(CL_INVALID_PIPE_SIZE)?;
++        let mut init = vec![0u8; size];
++        init[8..12].copy_from_slice(&max_packets.to_ne_bytes());
++        init[12..16].copy_from_slice(&packet_size.to_ne_bytes());
++
++        let buffer = Self::new_buffer(
++            context,
++            flags | CL_MEM_COPY_HOST_PTR as cl_mem_flags,
++            size,
++            init.as_mut_ptr().cast(),
++            Properties::default(),
++        )?;
++        // nobody else has the new buffer yet (no device address was asked for)
++        let mut buffer = Arc::try_unwrap(buffer).map_err(|_| CL_OUT_OF_HOST_MEMORY)?;
++        buffer.base.mem_type = CL_MEM_OBJECT_PIPE;
++        buffer.base.flags = flags;
++        buffer.pipe = Some([packet_size, max_packets]);
++        Ok(Arc::new(buffer))
++    }
++
+     pub fn new_sub_buffer(
+         parent: Arc<Buffer>,
+         flags: cl_mem_flags,
+@@ -939,6 +973,7 @@ impl MemBase {
+                 cbs: Mutex::new(Vec::new()),
+                 alloc: Allocation::new_sub(Mem::Buffer(parent), offset),
+             },
++            pipe: None,
+             address: address,
+             maps: Mutex::new(TrackedPointers::new()),
+         })
+@@ -1127,6 +1162,7 @@ impl MemBase {
+         Ok(if rusticl_type == RusticlTypes::Buffer {
+             Arc::new(Buffer {
+                 base: base,
++                pipe: None,
+                 address: None,
+                 maps: Mutex::new(TrackedPointers::new()),
+             })
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.c b/src/gallium/frontends/rusticl/rusticl_nir.c
+index dbe056840fb..02cd051ac6c 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -640,6 +640,77 @@ rusticl_lower_wg_collectives(nir_shader *nir, unsigned max_invocations)
+    return nir_shader_intrinsics_pass(nir, lower_wg_collective, nir_metadata_none, &state);
+ }
+ 
++/* OpenCL pipes (see vtn_handle_pipe for the layout): a reservation is a
++ * compare-and-swap loop on the own index of the kernel (write or read index)
++ * against the other index, once per work-group for the work_group_ variants
++ * (invocation 0, then a shared slot).
++ */
++static nir_def *
++pipe_reserve(nir_builder *b, nir_def *pipe, nir_def *num, bool write)
++{
++   const enum gl_access_qualifier access = ACCESS_COHERENT | ACCESS_VOLATILE;
++   nir_def *own = nir_iadd_imm(b, pipe, write ? 0 : 4);
++   nir_def *other = nir_iadd_imm(b, pipe, write ? 4 : 0);
++   nir_def *max = nir_load_global(b, 1, 32, nir_iadd_imm(b, pipe, 8),
++                                  .align_mul = 4, .access = access);
++
++   nir_variable *res = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "pipe_rid");
++   nir_store_var(b, res, nir_imm_int64(b, 0), 1);
++   nir_push_loop(b);
++   {
++      nir_def *cur = nir_load_global(b, 1, 32, own, .align_mul = 4, .access = access);
++      nir_def *oth = nir_load_global(b, 1, 32, other, .align_mul = 4, .access = access);
++      nir_def *avail = write ? nir_isub(b, max, nir_isub(b, cur, oth)) : nir_isub(b, oth, cur);
++      nir_break_if(b, nir_ior(b, nir_ieq_imm(b, num, 0), nir_ult(b, avail, num)));
++      nir_def *old = nir_global_atomic_swap(b, 32, own, cur, nir_iadd(b, cur, num),
++                                            .atomic_op = nir_atomic_op_cmpxchg);
++      nir_push_if(b, nir_ieq(b, old, cur));
++      {
++         nir_store_var(b, res, nir_pack_64_2x32_split(b, cur, nir_imm_int(b, 1)), 1);
++         nir_jump(b, nir_jump_break);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_loop(b, NULL);
++   return nir_load_var(b, res);
++}
++
++static bool
++lower_pipe(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_pipe_reserve_read &&
++       intr->intrinsic != nir_intrinsic_pipe_reserve_write)
++      return false;
++
++   const bool write = intr->intrinsic == nir_intrinsic_pipe_reserve_write;
++   nir_def *pipe = intr->src[0].ssa, *num = intr->src[1].ssa;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *res;
++
++   if (nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP) {
++      nir_variable *slot = nir_variable_create(b->shader, nir_var_mem_shared,
++                                               glsl_uint64_t_type(), "pipe_wg_rid");
++      nir_def *lid = wg_linear(b, nir_load_local_invocation_id(b), nir_load_workgroup_size(b));
++      wg_barrier(b);
++      nir_push_if(b, nir_ieq_imm(b, lid, 0));
++      nir_store_var(b, slot, pipe_reserve(b, pipe, num, write), 1);
++      nir_pop_if(b, NULL);
++      wg_barrier(b);
++      res = nir_load_var(b, slot);
++   } else {
++      res = pipe_reserve(b, pipe, num, write);
++   }
++
++   nir_def_replace(&intr->def, res);
++   return true;
++}
++
++bool
++rusticl_lower_pipes(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, lower_pipe, nir_metadata_none, NULL);
++}
++
+ /* Non-uniform work-groups: the last work-groups of a dimension that the
+  * work-group size does not divide run as their own dispatches with the
+  * remainder as block size and the work-group offset of their position (the Arm
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.h b/src/gallium/frontends/rusticl/rusticl_nir.h
+index 54c0bbd6b98..f953697f98c 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -32,3 +32,4 @@ bool rusticl_lower_wg_collectives(nir_shader *nir, unsigned max_invocations);
+ bool rusticl_lower_non_uniform_ids(nir_shader *nir);
+ bool rusticl_gather_global_initializers(nir_shader *nir, void *dst);
+ bool rusticl_has_global_pointer_initializers(nir_shader *nir);
++bool rusticl_lower_pipes(nir_shader *nir);

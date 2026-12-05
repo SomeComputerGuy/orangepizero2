@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 04:04:29 +0000
+Subject: [PATCH] spirv: CrossDevice memory scope as device scope for OpenCL
+
+memory_scope_all_svm_devices / all_devices (__opencl_c_atomic_scope_all_devices)
+use SpvScopeCrossDevice, which vtn rejected. With one device and no fine-grain
+SVM atomics, device scope covers it.
+
+Generated-by: LLM
+---
+ src/compiler/spirv/spirv_to_nir.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index a6dde1a19f1..26d09aee456 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -3509,6 +3509,15 @@ vtn_translate_scope(struct vtn_builder *b, SpvScope scope)
+    case SpvScopeShaderCallKHR:
+       return SCOPE_SHADER_CALL;
+ 
++   case SpvScopeCrossDevice:
++      /* OpenCL memory_scope_all_svm_devices / all_devices: one device, the
++       * host only sees SVM memory at synchronization points (no fine-grain
++       * SVM atomics), so device scope covers it.
++       */
++      vtn_fail_if(b->options->environment != NIR_SPIRV_OPENCL,
++                  "CrossDevice scope is only valid in OpenCL kernels");
++      return SCOPE_DEVICE;
++
+    default:
+       vtn_fail("Invalid memory scope");
+    }

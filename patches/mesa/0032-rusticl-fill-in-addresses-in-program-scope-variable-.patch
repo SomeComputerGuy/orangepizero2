@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 12 Nov 2026 23:04:54 +0000
+Subject: [PATCH] rusticl: fill in addresses in program-scope variable
+ initializers
+
+rusticl_gather_global_relocs lists the slots of the program-scope buffer
+that hold the address of a variable (nir_constant pointer_target): offset,
+target variable and size. They travel with the initial values in the
+kernel build (and the disk cache). At the first launch on a device, after
+binding the buffer gives its address, the slots get buffer address +
+target offset + byte offset, written through the helper context before
+the kernel runs.
+
+CTS basic progvar_prog_scope_init passes on llvmpipe; probe psgp passes.
+
+Generated-by: LLM
+---
+ src/gallium/frontends/rusticl/core/kernel.rs  | 85 ++++++++++++++++---
+ src/gallium/frontends/rusticl/core/program.rs | 51 +++++++++--
+ .../frontends/rusticl/mesa/compiler/nir.rs    | 10 +++
+ src/gallium/frontends/rusticl/rusticl_nir.c   | 66 +++++++++++++-
+ src/gallium/frontends/rusticl/rusticl_nir.h   | 14 +++
+ 5 files changed, 204 insertions(+), 22 deletions(-)
+
+diff --git a/src/gallium/frontends/rusticl/core/kernel.rs b/src/gallium/frontends/rusticl/core/kernel.rs
+index 1122094790d..446f2bf6cf9 100644
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -147,7 +147,24 @@ enum CompiledKernelArgType {
+     SharedSize,
+     EnqueuedLocalSize,
+     /// The buffer of the program-scope global variables, with their initial values
+-    ProgramGlobals(Arc<Vec<u8>>),
++    ProgramGlobals(Arc<ProgramGlobalsInit>),
++}
++
++/// An address in the initial values of the program-scope variables: the size-byte slot at offset
++/// holds a byte offset into the variable at target (an offset into the same buffer)
++#[derive(Hash, PartialEq, Eq, Clone, Default)]
++pub struct GlobalReloc {
++    pub offset: u32,
++    pub target: u32,
++    pub size: u8,
++}
++
++/// Initial contents of the buffer of the program-scope global variables
++#[derive(Hash, PartialEq, Eq, Clone, Default)]
++pub struct ProgramGlobalsInit {
++    pub data: Vec<u8>,
++    /// filled in with the address of the buffer once it exists
++    pub relocs: Vec<GlobalReloc>,
+ }
+ 
+ #[derive(Hash, PartialEq, Eq, Clone)]
+@@ -306,8 +323,15 @@ impl CompiledKernelArg {
+                     CompiledKernelArgType::EnqueuedLocalSize => blob_write_uint8(blob, 12),
+                     CompiledKernelArgType::ProgramGlobals(init) => {
+                         blob_write_uint8(blob, 13);
+-                        blob_write_uint32(blob, init.len() as u32);
+-                        blob_write_bytes(blob, init.as_ptr().cast(), init.len())
++                        blob_write_uint32(blob, init.data.len() as u32);
++                        blob_write_bytes(blob, init.data.as_ptr().cast(), init.data.len());
++                        blob_write_uint32(blob, init.relocs.len() as u32);
++                        for r in &init.relocs {
++                            blob_write_uint32(blob, r.offset);
++                            blob_write_uint32(blob, r.target);
++                            blob_write_uint8(blob, r.size);
++                        }
++                        true
+                     }
+                     &CompiledKernelArgType::APIArg(idx) => {
+                         blob_write_uint8(blob, 10);
+@@ -351,9 +375,23 @@ impl CompiledKernelArg {
+                         if ptr.is_null() {
+                             return None;
+                         }
+-                        CompiledKernelArgType::ProgramGlobals(Arc::new(
+-                            slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec(),
+-                        ))
++                        let data = slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec();
++                        let num_relocs = blob_read_uint32(blob) as usize;
++                        let mut relocs = Vec::with_capacity(num_relocs);
++                        for _ in 0..num_relocs {
++                            relocs.push(GlobalReloc {
++                                offset: blob_read_uint32(blob),
++                                target: blob_read_uint32(blob),
++                                size: blob_read_uint8(blob),
++                            });
++                        }
++                        if blob.overrun {
++                            return None;
++                        }
++                        CompiledKernelArgType::ProgramGlobals(Arc::new(ProgramGlobalsInit {
++                            data,
++                            relocs,
++                        }))
+                     }
+                     10 => {
+                         let idx = blob_read_uint32(blob) as usize;
+@@ -494,7 +532,7 @@ impl NirKernelBuilds {
+             .compiled_args
+             .iter()
+             .find_map(|a| match &a.kind {
+-                CompiledKernelArgType::ProgramGlobals(init) => Some(init.len()),
++                CompiledKernelArgType::ProgramGlobals(init) => Some(init.data.len()),
+                 _ => None,
+             })
+             .unwrap_or(0)
+@@ -1114,11 +1152,20 @@ fn compile_nir_variant(
+     // every kernel of a program has all its program-scope variables (none was removed so far), in
+     // the same order: one layout for the whole program
+     if has_globals {
+-        let init = nir
++        let data = nir
+             .global_initializers()
+             .expect("pointer initializers are refused in compile_nir_to_args");
++        let relocs = nir
++            .global_relocs()
++            .iter()
++            .map(|r| GlobalReloc {
++                offset: r.offset,
++                target: r.target,
++                size: r.size as u8,
++            })
++            .collect();
+         compiled_args[lower_state.program_globals_loc].kind =
+-            CompiledKernelArgType::ProgramGlobals(Arc::new(init));
++            CompiledKernelArgType::ProgramGlobals(Arc::new(ProgramGlobalsInit { data, relocs }));
+     }
+ 
+     opt_nir(nir, dev, true);
+@@ -1918,8 +1965,10 @@ impl Kernel {
+                     CompiledKernelArgType::ProgramGlobals(init) => Some(init),
+                     _ => None,
+                 })
+-                .map(|init| prog.globals_buffer(ctx.dev, init))
++                .map(|init| prog.globals_buffer(ctx.dev, init).map(|res| (res, init)))
+                 .transpose()?;
++            // index of the buffer of the program-scope variables in the global bindings
++            let mut program_globals_binding = None;
+             let mut exec_builder =
+                 KernelExecBuilder::new(ctx.dev, nir_kernel_build.input_size, buffer_arcs.len() + 2);
+             // Set it once so we get the alignment padding right
+@@ -2079,7 +2128,8 @@ impl Kernel {
+                         }
+                     }
+                     CompiledKernelArgType::ProgramGlobals(_) => {
+-                        exec_builder.add_global(program_globals.as_ref().unwrap(), 0);
++                        program_globals_binding = Some(exec_builder.resources.len());
++                        exec_builder.add_global(&program_globals.as_ref().unwrap().0, 0);
+                     }
+                     CompiledKernelArgType::ConstantBuffer => {
+                         assert!(nir_kernel_build.constant_buffer.is_some());
+@@ -2183,6 +2233,19 @@ impl Kernel {
+             ctx.bind_shader_images(iviews);
+             ctx.set_global_binding(resources, &mut globals);
+ 
++            // The binding gave the address of the buffer of the program-scope variables: fill in
++            // the addresses in their initial values before the first kernel runs.
++            if let (Some((_, init)), Some(idx)) = (&program_globals, program_globals_binding) {
++                if !init.relocs.is_empty() {
++                    let base = if ctx.dev.address_bits() == 64 {
++                        unsafe { globals[idx].cast::<u64>().read_unaligned() }
++                    } else {
++                        unsafe { globals[idx].read_unaligned() }.into()
++                    };
++                    prog.relocate_globals(ctx.dev, init, base);
++                }
++            }
++
+             ctx.memory_barrier(read_barriers);
+ 
+             // Per dimension the full work-groups, then the last smaller one of a non-uniform
+diff --git a/src/gallium/frontends/rusticl/core/program.rs b/src/gallium/frontends/rusticl/core/program.rs
+index e24b04ca118..b11b6566b89 100644
+--- a/src/gallium/frontends/rusticl/core/program.rs
++++ b/src/gallium/frontends/rusticl/core/program.rs
+@@ -96,8 +96,9 @@ pub struct Program {
+     pub devs: Vec<&'static Device>,
+     pub src: ProgramSourceType,
+     build: Mutex<ProgramBuild>,
+-    /// The buffers of the program-scope global variables, one per device
+-    globals: Mutex<HashMap<&'static Device, Arc<PipeResourceOwned>>>,
++    /// per device: the buffer of the program-scope variables, and whether the addresses in it are
++    /// filled in
++    globals: Mutex<HashMap<&'static Device, (Arc<PipeResourceOwned>, bool)>>,
+ }
+ 
+ impl_cl_type_trait!(cl_program, Program, CL_INVALID_PROGRAM);
+@@ -681,15 +682,16 @@ impl Program {
+     }
+ 
+     /// The buffer of the program-scope global variables on dev, created with their initial values
+-    /// at the first launch of a kernel of the program.
++    /// at the first launch of a kernel of the program. Addresses of variables in the initial
++    /// values are filled in by relocate_globals() once the launch knows the buffer's address.
+     pub fn globals_buffer(
+         &self,
+         dev: &'static Device,
+-        init: &[u8],
++        init: &ProgramGlobalsInit,
+     ) -> CLResult<Arc<PipeResourceOwned>> {
+         let mut globals = self.globals.lock().unwrap();
+-        if let Some(res) = globals.get(dev) {
+-            if res.width() as usize == init.len() {
++        if let Some((res, _)) = globals.get(dev) {
++            if res.width() as usize == init.data.len() {
+                 return Ok(Arc::clone(res));
+             }
+         }
+@@ -697,20 +699,51 @@ impl Program {
+         let res = dev
+             .screen()
+             .resource_create_buffer(
+-                init.len() as u32,
++                init.data.len() as u32,
+                 ResourceType::Normal,
+                 PIPE_BIND_GLOBAL,
+                 0,
+             )
+             .ok_or(CL_OUT_OF_RESOURCES)?;
+         dev.helper_ctx()
+-            .exec(|ctx| ctx.buffer_subdata(&res, 0, init.as_ptr().cast(), init.len() as u32))
++            .exec(|ctx| {
++                ctx.buffer_subdata(&res, 0, init.data.as_ptr().cast(), init.data.len() as u32)
++            })
+             .wait();
+         let res = Arc::new(res);
+-        globals.insert(dev, Arc::clone(&res));
++        globals.insert(dev, (Arc::clone(&res), init.relocs.is_empty()));
+         Ok(res)
+     }
+ 
++    /// Fills in the addresses of variables in the initial values of the program-scope variables
++    /// (once per device), base being the address of the buffer from globals_buffer() as kernels
++    /// see it. Called before the kernel is launched.
++    pub fn relocate_globals(&self, dev: &'static Device, init: &ProgramGlobalsInit, base: u64) {
++        let mut globals = self.globals.lock().unwrap();
++        let Some((res, relocated)) = globals.get_mut(dev) else {
++            return;
++        };
++        if *relocated {
++            return;
++        }
++
++        let mut data = init.data.clone();
++        for r in &init.relocs {
++            let size = r.size as usize;
++            let at = r.offset as usize..r.offset as usize + size;
++            let mut val = [0u8; 8];
++            val[..size].copy_from_slice(&data[at.clone()]);
++            let addr = u64::from_le_bytes(val)
++                .wrapping_add(base)
++                .wrapping_add(r.target.into());
++            data[at].copy_from_slice(&addr.to_le_bytes()[..size]);
++        }
++        dev.helper_ctx()
++            .exec(|ctx| ctx.buffer_subdata(res, 0, data.as_ptr().cast(), data.len() as u32))
++            .wait();
++        *relocated = true;
++    }
++
+     pub fn build_info(&self) -> MutexGuard<'_, ProgramBuild> {
+         self.build.lock().unwrap()
+     }
+diff --git a/src/gallium/frontends/rusticl/mesa/compiler/nir.rs b/src/gallium/frontends/rusticl/mesa/compiler/nir.rs
+index 36dc42a8acb..6155b7a75bb 100644
+--- a/src/gallium/frontends/rusticl/mesa/compiler/nir.rs
++++ b/src/gallium/frontends/rusticl/mesa/compiler/nir.rs
+@@ -502,6 +502,16 @@ impl NirShader {
+             .then_some(buf)
+     }
+ 
++    /// The addresses in the initial values of global_initializers()
++    pub fn global_relocs(&mut self) -> Vec<rusticl_global_reloc> {
++        let nir = self.nir.as_ptr();
++        let count = unsafe { rusticl_gather_global_relocs(nir, ptr::null_mut(), 0) };
++        let mut relocs = vec![rusticl_global_reloc::default(); count as usize];
++        let filled = unsafe { rusticl_gather_global_relocs(nir, relocs.as_mut_ptr(), count) };
++        assert_eq!(filled, count);
++        relocs
++    }
++
+     pub fn get_constant_buffer(&self) -> &[u8] {
+         unsafe {
+             let nir = self.nir.as_ref();
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.c b/src/gallium/frontends/rusticl/rusticl_nir.c
+index 02cd051ac6c..3a1c01ac740 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -755,8 +755,10 @@ rusticl_lower_non_uniform_ids(nir_shader *nir)
+ /* Program-scope global variables, laid out by nir_lower_vars_to_explicit_types
+  * (driver_location, global_mem_size, the same layout in every kernel of a
+  * program): writes their initial values to dst (global_mem_size bytes),
+- * zero for variables without an initializer. Pointer initializers (addresses
+- * of other variables) are not supported: returns false then.
++ * zero for variables without an initializer. Addresses of variables in the
++ * initializers (nir_constant::pointer_target) are written as the byte offset
++ * into their target, rusticl_gather_global_relocs lists them. Returns false
++ * for nir_variable::pointer_initializer, which OpenCL does not use.
+  */
+ bool
+ rusticl_gather_global_initializers(nir_shader *nir, void *dst)
+@@ -775,6 +777,66 @@ rusticl_gather_global_initializers(nir_shader *nir, void *dst)
+    return true;
+ }
+ 
++struct gather_relocs_state {
++   struct rusticl_global_reloc *relocs;
++   unsigned max;
++   unsigned count;
++};
++
++static void
++gather_relocs(struct gather_relocs_state *state, const nir_constant *c,
++              const struct glsl_type *type, uint32_t offset)
++{
++   if (glsl_type_is_vector_or_scalar(type)) {
++      if (!c->pointer_target)
++         return;
++      assert(glsl_type_is_scalar(type));
++      /* Only the program-scope variables have their addresses here. */
++      assert(c->pointer_target->data.mode == nir_var_mem_global);
++      if (state->count < state->max) {
++         state->relocs[state->count] = (struct rusticl_global_reloc) {
++            .offset = offset,
++            .target = c->pointer_target->data.driver_location,
++            .size = glsl_get_bit_size(type) / 8,
++         };
++      }
++      state->count++;
++   } else if (glsl_type_is_array_or_matrix(type)) {
++      const unsigned stride = glsl_get_explicit_stride(type);
++      const struct glsl_type *elem_type = glsl_get_array_element(type);
++      for (unsigned i = 0; i < c->num_elements; i++)
++         gather_relocs(state, c->elements[i], elem_type, offset + i * stride);
++   } else {
++      assert(glsl_type_is_struct_or_ifc(type));
++      for (unsigned i = 0; i < c->num_elements; i++) {
++         gather_relocs(state, c->elements[i], glsl_get_struct_field(type, i),
++                       offset + glsl_get_struct_field_offset(type, i));
++      }
++   }
++}
++
++/* The addresses in the initial values written by
++ * rusticl_gather_global_initializers: fills in up to max relocations and
++ * returns how many there are.
++ */
++unsigned
++rusticl_gather_global_relocs(nir_shader *nir, struct rusticl_global_reloc *relocs,
++                             unsigned max)
++{
++   struct gather_relocs_state state = {
++      .relocs = relocs,
++      .max = max,
++   };
++
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_global) {
++      if (var->constant_initializer) {
++         gather_relocs(&state, var->constant_initializer, var->type,
++                       var->data.driver_location);
++      }
++   }
++   return state.count;
++}
++
+ bool
+ rusticl_has_global_pointer_initializers(nir_shader *nir)
+ {
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.h b/src/gallium/frontends/rusticl/rusticl_nir.h
+index f953697f98c..233adfe150b 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -31,5 +31,19 @@ bool rusticl_lower_global_to_shared_scratch(nir_shader *nir);
+ bool rusticl_lower_wg_collectives(nir_shader *nir, unsigned max_invocations);
+ bool rusticl_lower_non_uniform_ids(nir_shader *nir);
+ bool rusticl_gather_global_initializers(nir_shader *nir, void *dst);
++
++/* An address in the initial values of the program-scope variables: the
++ * size-byte slot at offset holds a byte offset into the variable at
++ * driver_location target, to which the address of the buffer plus target is
++ * added once the buffer exists.
++ */
++struct rusticl_global_reloc {
++    uint32_t offset;
++    uint32_t target;
++    uint32_t size;
++};
++
++unsigned rusticl_gather_global_relocs(nir_shader *nir, struct rusticl_global_reloc *relocs,
++                                      unsigned max);
+ bool rusticl_has_global_pointer_initializers(nir_shader *nir);
+ bool rusticl_lower_pipes(nir_shader *nir);

@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 04:00:57 +0000
+Subject: [PATCH] rusticl: pipes only with the generic address space
+
+clang refuses __opencl_c_pipes without __opencl_c_generic_address_space
+(OpenCL C 3.0), so every program failed to build on devices with pipes but no
+generic address space (llvmpipe in the CTS).
+
+Generated-by: LLM
+---
+ src/gallium/frontends/rusticl/core/device.rs | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/frontends/rusticl/core/device.rs b/src/gallium/frontends/rusticl/core/device.rs
+index ea9cbb76ed8..2b88de1507f 100644
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -912,9 +912,10 @@ impl DeviceBase {
+         64 * 1024
+     }
+ 
+-    /// OpenCL 2.0 pipes (vtn_handle_pipe, rusticl_lower_pipes)
++    /// OpenCL 2.0 pipes (vtn_handle_pipe, rusticl_lower_pipes). clang only accepts
++    /// __opencl_c_pipes together with __opencl_c_generic_address_space.
+     pub fn pipes_supported(&self) -> bool {
+-        true
++        self.generic_address_space_supported()
+     }
+ 
+     pub fn wg_collectives_supported(&self) -> bool {

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 13 Nov 2026 01:26:43 +0000
+Subject: [PATCH] nir/opt_dead_write_vars: only shared stores are dead at the
+ end
+
+A store through a generic deref is not of a single mode, so
+nir_deref_mode_is() asserted on it at the end of the program. Use
+nir_deref_mode_must_be() for the shared-memory check.
+
+Generated-by: LLM
+---
+ src/compiler/nir/nir_opt_dead_write_vars.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/src/compiler/nir/nir_opt_dead_write_vars.c b/src/compiler/nir/nir_opt_dead_write_vars.c
+index a812bf8b23c..91b69dc7a5c 100644
+--- a/src/compiler/nir/nir_opt_dead_write_vars.c
++++ b/src/compiler/nir/nir_opt_dead_write_vars.c
+@@ -314,8 +314,7 @@ remove_dead_write_vars_local(nir_shader *shader, nir_block *block,
+     */
+    if (ends_program(block, is_entrypoint)) {
+       util_dynarray_foreach_reverse(unused_writes, struct write_entry, entry) {
+-         if (nir_deref_mode_may_be(entry->dst, nir_var_mem_shared) &&
+-             nir_deref_mode_is(entry->dst, nir_var_mem_shared)) {
++         if (nir_deref_mode_must_be(entry->dst, nir_var_mem_shared)) {
+             nir_instr_remove(&entry->intrin->instr);
+             progress = true;
+          }

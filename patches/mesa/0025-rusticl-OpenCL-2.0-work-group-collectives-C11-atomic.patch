@@ -1,0 +1,1519 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 03:46:41 +0000
+Subject: [PATCH] rusticl: OpenCL 2.0 work-group collectives, C11 atomics,
+ non-uniform work-groups, program-scope globals
+
+Work-group collective functions (__opencl_c_work_group_collective_functions):
+vtn turns work-group scope OpGroup* into new workgroup_reduce /
+workgroup_{inclusive,exclusive}_scan / workgroup_broadcast intrinsics when
+cl_max_workgroup_invocations is set; rusticl lowers them after inlining, as
+the Arm blob does on Mali-G31: 32-bit atomic-capable reductions through one
+shared slot (identity, barrier, atomic, barrier, load), everything else
+through a shared array and a loop, broadcast through a shared slot.
+
+C11 atomics: report acq_rel/seq_cst order and device/all-devices scope
+(atomic memory capabilities 0x77, fence 0x7f). Bifrost atomics and barriers
+already give these orders, the blob emits no extra fences either.
+
+Non-uniform work-groups: new enqueued_workgroup_size system value
+(SpvBuiltInEnqueuedWorkgroupSize). A grid that does not divide is launched as
+up to 8 dispatches (full and remainder groups per dimension) with work-group
+offsets; the Default variant computes global ids from the enqueued size. The
+-54 check stays for -cl-uniform-work-group-size and CL 1.x programs.
+
+Program-scope global variables (__opencl_c_program_scope_global_variables):
+CrossWorkgroup variables (with initializers) are kept in every kernel and laid
+out the same way; the initial values travel with the kernel build and fill one
+buffer per program and device at the first launch. Pointer initializers
+(addresses of other variables) are refused at build time for now.
+CL_DEVICE_MAX_GLOBAL_VARIABLE_SIZE is 64 KiB like the blob.
+
+Generated-by: LLM
+---
+ src/compiler/clc/clc.h                        |   4 +
+ src/compiler/clc/clc_helpers.cpp              |  12 +
+ src/compiler/nir/nir.c                        |   4 +
+ src/compiler/nir/nir.h                        |   4 +
+ src/compiler/nir/nir_gather_info.c            |   1 +
+ src/compiler/nir/nir_intrinsics.py            |  16 ++
+ src/compiler/nir/nir_lower_system_values.c    |   6 +
+ src/compiler/shader_enums.c                   |   1 +
+ src/compiler/shader_enums.h                   |   4 +
+ src/compiler/spirv/nir_spirv.h                |   8 +
+ src/compiler/spirv/spirv_to_nir.c             |   5 +-
+ src/compiler/spirv/vtn_subgroup.c             | 117 +++++++++
+ src/compiler/spirv/vtn_variables.c            |  20 +-
+ src/gallium/frontends/rusticl/api/device.rs   |  31 ++-
+ src/gallium/frontends/rusticl/api/kernel.rs   |   9 +-
+ src/gallium/frontends/rusticl/api/program.rs  |   4 +-
+ src/gallium/frontends/rusticl/core/device.rs  |  42 +++
+ src/gallium/frontends/rusticl/core/kernel.rs  | 205 ++++++++++++---
+ src/gallium/frontends/rusticl/core/program.rs |  66 ++++-
+ .../rusticl/mesa/compiler/clc/spirv.rs        |   3 +
+ .../frontends/rusticl/mesa/compiler/nir.rs    |  30 +++
+ src/gallium/frontends/rusticl/rusticl_nir.c   | 247 ++++++++++++++++++
+ src/gallium/frontends/rusticl/rusticl_nir.h   |   6 +
+ 23 files changed, 799 insertions(+), 46 deletions(-)
+
+diff --git a/src/compiler/clc/clc.h b/src/compiler/clc/clc.h
+index 8db5773ec03..cd8ec989e70 100644
+--- a/src/compiler/clc/clc.h
++++ b/src/compiler/clc/clc.h
+@@ -50,10 +50,12 @@ enum clc_spirv_version {
+ };
+ 
+ struct clc_optional_features {
++   bool atomic_order_acq_rel;
+    bool atomic_order_seq_cst;
+    bool atomic_scope_device;
+    bool atomic_fp32_add;
+    bool atomic_fp32_minmax;
++   bool atomic_scope_all_devices;
+    bool extended_bit_ops;
+    bool fp16;
+    bool fp64;
+@@ -71,6 +73,7 @@ struct clc_optional_features {
+    bool integer_dot_product;
+    bool intel_subgroups;
+    bool kernel_clock;
++   bool program_scope_global_variables;
+    /* OpenCL core subgroups */
+    bool subgroups;
+    /* OpenCL extension cl_khr_subgroups, which requires independent forward
+@@ -86,6 +89,7 @@ struct clc_optional_features {
+    bool subgroups_rotate;
+    bool subgroups_shuffle;
+    bool subgroups_shuffle_relative;
++   bool work_group_collective_functions;
+ };
+ 
+ struct clc_compile_args {
+diff --git a/src/compiler/clc/clc_helpers.cpp b/src/compiler/clc/clc_helpers.cpp
+index a375d004834..2047d95510c 100644
+--- a/src/compiler/clc/clc_helpers.cpp
++++ b/src/compiler/clc/clc_helpers.cpp
+@@ -966,6 +966,9 @@ clc_compile_to_llvm_module(LLVMContext &llvm_ctx,
+    c->getPreprocessorOpts().addMacroDef("cl_khr_expect_assume=1");
+ 
+    bool needs_opencl_c_h = false;
++   if (args->features.atomic_order_acq_rel) {
++      c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_atomic_order_acq_rel");
++   }
+    if (args->features.atomic_order_seq_cst) {
+       c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_atomic_order_seq_cst");
+    }
+@@ -984,6 +987,15 @@ clc_compile_to_llvm_module(LLVMContext &llvm_ctx,
+          c->getPreprocessorOpts().addMacroDef("__opencl_c_ext_fp32_local_atomic_min_max=1");
+       }
+    }
++   if (args->features.atomic_scope_all_devices) {
++      c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_atomic_scope_all_devices");
++   }
++   if (args->features.program_scope_global_variables) {
++      c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_program_scope_global_variables");
++   }
++   if (args->features.work_group_collective_functions) {
++      c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_work_group_collective_functions");
++   }
+    if (args->features.extended_bit_ops) {
+       c->getPreprocessorOpts().addMacroDef("cl_khr_extended_bit_ops=1");
+    }
+diff --git a/src/compiler/nir/nir.c b/src/compiler/nir/nir.c
+index 7c7f435eeae..c81691f565e 100644
+--- a/src/compiler/nir/nir.c
++++ b/src/compiler/nir/nir.c
+@@ -2531,6 +2531,8 @@ nir_intrinsic_from_system_value(gl_system_value val)
+       return nir_intrinsic_load_global_invocation_index;
+    case SYSTEM_VALUE_GLOBAL_GROUP_SIZE:
+       return nir_intrinsic_load_global_size;
++   case SYSTEM_VALUE_ENQUEUED_WORKGROUP_SIZE:
++      return nir_intrinsic_load_enqueued_workgroup_size;
+    case SYSTEM_VALUE_WORK_DIM:
+       return nir_intrinsic_load_work_dim;
+    case SYSTEM_VALUE_USER_DATA_AMD:
+@@ -2736,6 +2738,8 @@ nir_system_value_from_intrinsic(nir_intrinsic_op intrin)
+       return SYSTEM_VALUE_GLOBAL_INVOCATION_INDEX;
+    case nir_intrinsic_load_global_size:
+       return SYSTEM_VALUE_GLOBAL_GROUP_SIZE;
++   case nir_intrinsic_load_enqueued_workgroup_size:
++      return SYSTEM_VALUE_ENQUEUED_WORKGROUP_SIZE;
+    case nir_intrinsic_load_work_dim:
+       return SYSTEM_VALUE_WORK_DIM;
+    case nir_intrinsic_load_user_data_amd:
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index ff240f7b442..a31f35e3ac3 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -6354,6 +6354,10 @@ typedef struct nir_lower_compute_system_values_options {
+     * and compute it quickly. Fall back to slow computation if not.
+     */
+    bool shortcut_1d_workgroup_id : 1;
++   /* load_enqueued_workgroup_size is lowered by the caller (OpenCL non-uniform
++    * work-groups); otherwise it becomes load_workgroup_size.
++    */
++   bool has_enqueued_workgroup_size : 1;
+    uint32_t num_workgroups[3]; /* Compile-time-known dispatch sizes, or 0 if unknown. */
+ } nir_lower_compute_system_values_options;
+ 
+diff --git a/src/compiler/nir/nir_gather_info.c b/src/compiler/nir/nir_gather_info.c
+index a86cdbe4d91..08093717da6 100644
+--- a/src/compiler/nir/nir_gather_info.c
++++ b/src/compiler/nir/nir_gather_info.c
+@@ -769,6 +769,7 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader)
+    case nir_intrinsic_load_base_global_invocation_id:
+    case nir_intrinsic_load_global_invocation_index:
+    case nir_intrinsic_load_global_size:
++   case nir_intrinsic_load_enqueued_workgroup_size:
+    case nir_intrinsic_load_workgroup_id:
+    case nir_intrinsic_load_base_workgroup_id:
+    case nir_intrinsic_load_workgroup_index:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index dd46072e5c3..d2da1277639 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -653,6 +653,19 @@ intrinsic("inclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
+ intrinsic("exclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
+           indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+ 
++# OpenCL work-group collectives (work_group_reduce/scan_*/broadcast): like the
++# subgroup operations above, but over the whole workgroup. Lowered by the
++# OpenCL frontend with shared memory and barriers, so they are never moved or
++# removed. workgroup_broadcast: src[1] is the local id (vec3) of the source
++# invocation.
++intrinsic("workgroup_reduce", src_comp=[1], dest_comp=1, bit_sizes=src0,
++          indices=[REDUCTION_OP])
++intrinsic("workgroup_inclusive_scan", src_comp=[1], dest_comp=1, bit_sizes=src0,
++          indices=[REDUCTION_OP])
++intrinsic("workgroup_exclusive_scan", src_comp=[1], dest_comp=1, bit_sizes=src0,
++          indices=[REDUCTION_OP])
++intrinsic("workgroup_broadcast", src_comp=[1, 3], dest_comp=1, bit_sizes=src0)
++
+ # AMD shader ballot operations
+ intrinsic("quad_swizzle_amd", src_comp=[0], dest_comp=0, bit_sizes=src0,
+           indices=[SWIZZLE_MASK, FETCH_INACTIVE],
+@@ -1096,6 +1109,9 @@ system_value("base_global_invocation_id", 3, bit_sizes=[32, 64])
+ system_value("global_invocation_index", 1, bit_sizes=[32, 64])
+ # threads per dimension in an invocation
+ system_value("global_size", 3, bit_sizes=[32, 64])
++# OpenCL get_enqueued_local_size(): the work-group size of the NDRange; the
++# last work-groups of a non-uniform NDRange are smaller (workgroup_size)
++system_value("enqueued_workgroup_size", 3, bit_sizes=[32, 64])
+ system_value("work_dim", 1)
+ system_value("line_width", 1)
+ system_value("aa_line_width", 1)
+diff --git a/src/compiler/nir/nir_lower_system_values.c b/src/compiler/nir/nir_lower_system_values.c
+index 6dbc0acc732..5bb73e39530 100644
+--- a/src/compiler/nir/nir_lower_system_values.c
++++ b/src/compiler/nir/nir_lower_system_values.c
+@@ -758,6 +758,12 @@ lower_compute_system_value_instr(nir_builder *b,
+       return NULL;
+    }
+ 
++   case nir_intrinsic_load_enqueued_workgroup_size:
++      /* Without non-uniform work-groups every work-group has the enqueued size */
++      if (options && options->has_enqueued_workgroup_size)
++         return NULL;
++      return nir_u2uN(b, nir_load_workgroup_size(b), bit_size);
++
+    case nir_intrinsic_load_workgroup_id: {
+       if (options && options->lower_workgroup_id_to_index) {
+          nir_def *wg_idx = nir_load_workgroup_index(b);
+diff --git a/src/compiler/shader_enums.c b/src/compiler/shader_enums.c
+index 68567160d27..51959f058a0 100644
+--- a/src/compiler/shader_enums.c
++++ b/src/compiler/shader_enums.c
+@@ -413,6 +413,7 @@ gl_system_value_name(gl_system_value sysval)
+      ENUM(SYSTEM_VALUE_BASE_WORKGROUP_ID),
+      ENUM(SYSTEM_VALUE_NUM_WORKGROUPS),
+      ENUM(SYSTEM_VALUE_WORKGROUP_SIZE),
++     ENUM(SYSTEM_VALUE_ENQUEUED_WORKGROUP_SIZE),
+      ENUM(SYSTEM_VALUE_GLOBAL_GROUP_SIZE),
+      ENUM(SYSTEM_VALUE_USER_DATA_AMD),
+      ENUM(SYSTEM_VALUE_WORK_DIM),
+diff --git a/src/compiler/shader_enums.h b/src/compiler/shader_enums.h
+index 13d3b006c76..256f1609e21 100644
+--- a/src/compiler/shader_enums.h
++++ b/src/compiler/shader_enums.h
+@@ -848,6 +848,10 @@ typedef enum
+    SYSTEM_VALUE_WORKGROUP_INDEX,
+    SYSTEM_VALUE_NUM_WORKGROUPS,
+    SYSTEM_VALUE_WORKGROUP_SIZE,
++   /** OpenCL get_enqueued_local_size(): the work-group size of the NDRange,
++    * which differs from SYSTEM_VALUE_WORKGROUP_SIZE in the last, partial,
++    * work-groups of non-uniform NDRanges. */
++   SYSTEM_VALUE_ENQUEUED_WORKGROUP_SIZE,
+    SYSTEM_VALUE_GLOBAL_GROUP_SIZE,
+    SYSTEM_VALUE_WORK_DIM,
+    SYSTEM_VALUE_USER_DATA_AMD,
+diff --git a/src/compiler/spirv/nir_spirv.h b/src/compiler/spirv/nir_spirv.h
+index 22565dba5d5..e429a54893e 100644
+--- a/src/compiler/spirv/nir_spirv.h
++++ b/src/compiler/spirv/nir_spirv.h
+@@ -71,6 +71,14 @@ struct spirv_to_nir_options {
+    /* Whether or not printf is supported */
+    bool printf;
+ 
++   /* OpenCL: the largest number of invocations of a workgroup. When non-zero,
++    * the work-group scope OpGroup* collectives (work_group_reduce/scan/
++    * broadcast/all/any) become the workgroup_* intrinsics, which the frontend
++    * lowers for workgroups of up to this size. When zero they are subgroup
++    * operations as before.
++    */
++   uint32_t cl_max_workgroup_invocations;
++
+    /* Whether or not the driver wants consume debug information (Debugging purposes). */
+    bool debug_info;
+ 
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index 0cd190a43b3..a60771ceb64 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -8156,10 +8156,13 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
+          .can_remove_var = can_remove,
+          .can_remove_var_data = b->vars_used_indirectly,
+       };
++      /* OpenCL program-scope variables stay, see vtn_handle_variables */
+       nir_remove_dead_variables(b->shader, ~(nir_var_function_temp |
+                                              nir_var_shader_out |
+                                              nir_var_shader_in |
+-                                             nir_var_system_value),
++                                             nir_var_system_value |
++                                             (b->options->environment == NIR_SPIRV_OPENCL ?
++                                              nir_var_mem_global : 0)),
+                                 b->vars_used_indirectly ? &dead_opts : NULL);
+    }
+ 
+diff --git a/src/compiler/spirv/vtn_subgroup.c b/src/compiler/spirv/vtn_subgroup.c
+index a1af8809335..641295ac10c 100644
+--- a/src/compiler/spirv/vtn_subgroup.c
++++ b/src/compiler/spirv/vtn_subgroup.c
+@@ -49,12 +49,129 @@ vtn_build_subgroup_instr(struct vtn_builder *b,
+    return dst;
+ }
+ 
++/* OpenCL work-group collectives (work-group scope OpGroup*): emitted as the
++ * workgroup_* intrinsics, which the OpenCL frontend lowers in the shader once
++ * the control flow is structured (rusticl_lower_wg_collectives).
++ */
++static bool
++vtn_is_wg_collective(struct vtn_builder *b, SpvOp opcode, const uint32_t *w)
++{
++   if (!b->options->cl_max_workgroup_invocations)
++      return false;
++
++   switch (opcode) {
++   case SpvOpGroupAll:
++   case SpvOpGroupAny:
++   case SpvOpGroupBroadcast:
++   case SpvOpGroupIAdd:
++   case SpvOpGroupFAdd:
++   case SpvOpGroupFMin:
++   case SpvOpGroupUMin:
++   case SpvOpGroupSMin:
++   case SpvOpGroupFMax:
++   case SpvOpGroupUMax:
++   case SpvOpGroupSMax:
++   case SpvOpGroupIMulKHR:
++   case SpvOpGroupFMulKHR:
++   case SpvOpGroupBitwiseAndKHR:
++   case SpvOpGroupBitwiseOrKHR:
++   case SpvOpGroupBitwiseXorKHR:
++   case SpvOpGroupLogicalAndKHR:
++   case SpvOpGroupLogicalOrKHR:
++   case SpvOpGroupLogicalXorKHR:
++      return vtn_constant_uint(b, w[3]) == SpvScopeWorkgroup;
++   default:
++      return false;
++   }
++}
++
++static nir_def *
++vtn_wg_reduce_scan(struct vtn_builder *b, SpvGroupOperation gop, nir_op op,
++                   nir_def *x)
++{
++   nir_builder *nb = &b->nb;
++   vtn_fail_if(x->num_components != 1, "work-group collective of a vector");
++   const bool is_bool = x->bit_size == 1;
++   if (is_bool)
++      x = nir_b2i32(nb, x);
++
++   nir_def *r;
++   switch (gop) {
++   case SpvGroupOperationReduce:
++      r = nir_workgroup_reduce(nb, x, .reduction_op = op);
++      break;
++   case SpvGroupOperationInclusiveScan:
++      r = nir_workgroup_inclusive_scan(nb, x, .reduction_op = op);
++      break;
++   case SpvGroupOperationExclusiveScan:
++      r = nir_workgroup_exclusive_scan(nb, x, .reduction_op = op);
++      break;
++   default:
++      vtn_fail("work-group collective with group operation %u", gop);
++   }
++   return is_bool ? nir_ine_imm(nb, r, 0) : r;
++}
++
++static void
++vtn_handle_wg_collective(struct vtn_builder *b, SpvOp opcode,
++                         const uint32_t *w, unsigned count)
++{
++   nir_op op;
++
++   switch (opcode) {
++   case SpvOpGroupAll:
++   case SpvOpGroupAny:
++      vtn_push_nir_ssa(b, w[2],
++         vtn_wg_reduce_scan(b, SpvGroupOperationReduce,
++                            opcode == SpvOpGroupAll ? nir_op_iand : nir_op_ior,
++                            vtn_get_nir_ssa(b, w[4])));
++      return;
++   case SpvOpGroupBroadcast: {
++      nir_def *x = vtn_get_nir_ssa(b, w[4]);
++      vtn_fail_if(x->num_components != 1, "work_group_broadcast of a vector");
++      nir_def *id = nir_u2u32(&b->nb, vtn_get_nir_ssa(b, w[5]));
++      /* the local id as a vec3, missing components 0 */
++      nir_def *c[3];
++      for (unsigned i = 0; i < 3; i++)
++         c[i] = i < id->num_components ? nir_channel(&b->nb, id, i) : nir_imm_int(&b->nb, 0);
++      vtn_push_nir_ssa(b, w[2], nir_workgroup_broadcast(&b->nb, x, nir_vec(&b->nb, c, 3)));
++      return;
++   }
++   case SpvOpGroupIAdd:          op = nir_op_iadd; break;
++   case SpvOpGroupFAdd:          op = nir_op_fadd; break;
++   case SpvOpGroupFMin:          op = nir_op_fmin; break;
++   case SpvOpGroupUMin:          op = nir_op_umin; break;
++   case SpvOpGroupSMin:          op = nir_op_imin; break;
++   case SpvOpGroupFMax:          op = nir_op_fmax; break;
++   case SpvOpGroupUMax:          op = nir_op_umax; break;
++   case SpvOpGroupSMax:          op = nir_op_imax; break;
++   case SpvOpGroupIMulKHR:       op = nir_op_imul; break;
++   case SpvOpGroupFMulKHR:       op = nir_op_fmul; break;
++   case SpvOpGroupBitwiseAndKHR: op = nir_op_iand; break;
++   case SpvOpGroupBitwiseOrKHR:  op = nir_op_ior;  break;
++   case SpvOpGroupBitwiseXorKHR: op = nir_op_ixor; break;
++   case SpvOpGroupLogicalAndKHR: op = nir_op_iand; break;
++   case SpvOpGroupLogicalOrKHR:  op = nir_op_ior;  break;
++   case SpvOpGroupLogicalXorKHR: op = nir_op_ixor; break;
++   default:
++      UNREACHABLE("not a work-group collective");
++   }
++
++   vtn_push_nir_ssa(b, w[2], vtn_wg_reduce_scan(b, (SpvGroupOperation)w[4], op,
++                                                vtn_get_nir_ssa(b, w[5])));
++}
++
+ void
+ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
+                     const uint32_t *w, unsigned count)
+ {
+    struct vtn_type *dest_type = vtn_get_type(b, w[1]);
+ 
++   if (vtn_is_wg_collective(b, opcode, w)) {
++      vtn_handle_wg_collective(b, opcode, w, count);
++      return;
++   }
++
+    switch (opcode) {
+    case SpvOpGroupNonUniformElect: {
+       vtn_fail_if(dest_type->type != glsl_bool_type(),
+diff --git a/src/compiler/spirv/vtn_variables.c b/src/compiler/spirv/vtn_variables.c
+index d9c8202a0ea..4e8e8a7fed6 100644
+--- a/src/compiler/spirv/vtn_variables.c
++++ b/src/compiler/spirv/vtn_variables.c
+@@ -1041,10 +1041,13 @@ vtn_get_builtin_location(struct vtn_builder *b,
+       set_mode_system_value(b, mode);
+       break;
+    case SpvBuiltInWorkgroupSize:
+-   case SpvBuiltInEnqueuedWorkgroupSize:
+       *location = SYSTEM_VALUE_WORKGROUP_SIZE;
+       set_mode_system_value(b, mode);
+       break;
++   case SpvBuiltInEnqueuedWorkgroupSize:
++      *location = SYSTEM_VALUE_ENQUEUED_WORKGROUP_SIZE;
++      set_mode_system_value(b, mode);
++      break;
+    case SpvBuiltInWorkgroupId:
+       *location = SYSTEM_VALUE_WORKGROUP_ID;
+       set_mode_system_value(b, mode);
+@@ -2411,10 +2414,10 @@ vtn_create_variable(struct vtn_builder *b, struct vtn_value *val,
+          break;
+ 
+       case SpvStorageClassCrossWorkgroup:
++         /* OpenCL program-scope global variables: the frontend places them
++          * in a buffer of the program and writes the initializers there.
++          */
+          vtn_assert(b->options->environment == NIR_SPIRV_OPENCL);
+-         vtn_fail("Initializer for CrossWorkgroup variable %u "
+-                  "not yet supported in Mesa.",
+-                  vtn_id_for_value(b, val));
+          break;
+ 
+       default: {
+@@ -2829,7 +2832,14 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
+        * SPIR-V 1.4 the interface is only used for I/O variables, so extra
+        * variables will still need to be removed later.
+        */
+-      if (!b->options->create_library &&
++      /* OpenCL program-scope (CrossWorkgroup) variables are kept in every
++       * kernel: the frontend lays all of them out in one buffer of the
++       * program, the same way for each kernel.
++       */
++      const bool is_cl_program_var =
++         b->options->environment == NIR_SPIRV_OPENCL &&
++         storage_class == SpvStorageClassCrossWorkgroup;
++      if (!b->options->create_library && !is_cl_program_var &&
+           (is_io || (b->version >= 0x10400 && is_global))) {
+          if (!bsearch(&w[2], b->interface_ids, b->interface_ids_count, 4, cmp_uint32_t))
+             break;
+diff --git a/src/gallium/frontends/rusticl/api/device.rs b/src/gallium/frontends/rusticl/api/device.rs
+index a028e5d8e1a..afcaaab2821 100644
+--- a/src/gallium/frontends/rusticl/api/device.rs
++++ b/src/gallium/frontends/rusticl/api/device.rs
+@@ -41,14 +41,27 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+         #[allow(non_upper_case_globals)]
+         match q {
+             CL_DEVICE_ADDRESS_BITS => v.write::<cl_uint>(dev.address_bits()),
++            // every order and scope, as the Arm blob reports on this GPU (0x7f): atomics and
++            // fences of all scopes are plain atomic instructions and barriers, see
++            // __opencl_c_atomic_* in Device::fill_extensions. The work-item scope is a fence scope
++            // only.
+             CL_DEVICE_ATOMIC_FENCE_CAPABILITIES => v.write::<cl_device_atomic_capabilities>(
+                 (CL_DEVICE_ATOMIC_ORDER_RELAXED
+                     | CL_DEVICE_ATOMIC_ORDER_ACQ_REL
+-                    | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP)
++                    | CL_DEVICE_ATOMIC_ORDER_SEQ_CST
++                    | CL_DEVICE_ATOMIC_SCOPE_WORK_ITEM
++                    | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP
++                    | CL_DEVICE_ATOMIC_SCOPE_DEVICE
++                    | CL_DEVICE_ATOMIC_SCOPE_ALL_DEVICES)
+                     as cl_device_atomic_capabilities,
+             ),
+             CL_DEVICE_ATOMIC_MEMORY_CAPABILITIES => v.write::<cl_device_atomic_capabilities>(
+-                (CL_DEVICE_ATOMIC_ORDER_RELAXED | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP)
++                (CL_DEVICE_ATOMIC_ORDER_RELAXED
++                    | CL_DEVICE_ATOMIC_ORDER_ACQ_REL
++                    | CL_DEVICE_ATOMIC_ORDER_SEQ_CST
++                    | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP
++                    | CL_DEVICE_ATOMIC_SCOPE_DEVICE
++                    | CL_DEVICE_ATOMIC_SCOPE_ALL_DEVICES)
+                     as cl_device_atomic_capabilities,
+             ),
+             CL_DEVICE_AVAILABLE => v.write::<bool>(true),
+@@ -99,7 +112,9 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             CL_DEVICE_GLOBAL_MEM_CACHE_SIZE => v.write::<cl_ulong>(0),
+             CL_DEVICE_GLOBAL_MEM_CACHELINE_SIZE => v.write::<cl_uint>(0),
+             CL_DEVICE_GLOBAL_MEM_SIZE => v.write::<cl_ulong>(dev.global_mem_size()),
+-            CL_DEVICE_GLOBAL_VARIABLE_PREFERRED_TOTAL_SIZE => v.write::<usize>(0),
++            CL_DEVICE_GLOBAL_VARIABLE_PREFERRED_TOTAL_SIZE => {
++                v.write::<usize>(dev.max_global_variable_size())
++            }
+             // Provided by cl_ext_float_atomics
+             CL_DEVICE_HALF_FP_ATOMIC_CAPABILITIES_EXT if dev.has_atomic_float() => {
+                 v.write::<cl_device_fp_atomic_capabilities_ext>(0)
+@@ -186,7 +201,7 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             // TODO atm implemented as mem_const
+             CL_DEVICE_MAX_CONSTANT_ARGS => v.write::<cl_uint>(dev.const_max_count()),
+             CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE => v.write::<cl_ulong>(dev.const_max_size()),
+-            CL_DEVICE_MAX_GLOBAL_VARIABLE_SIZE => v.write::<usize>(0),
++            CL_DEVICE_MAX_GLOBAL_VARIABLE_SIZE => v.write::<usize>(dev.max_global_variable_size()),
+             CL_DEVICE_MAX_MEM_ALLOC_SIZE => v.write::<cl_ulong>(dev.max_mem_alloc()),
+             CL_DEVICE_MAX_NUM_SUB_GROUPS => v.write::<cl_uint>(if dev.subgroups_supported() {
+                 dev.max_subgroups()
+@@ -225,7 +240,9 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             CL_DEVICE_NODE_MASK => {
+                 v.write::<cl_uint>(dev.screen().device_node_mask().unwrap_or_default())
+             }
+-            CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT => v.write::<bool>(false),
++            CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT => {
++                v.write::<bool>(dev.non_uniform_wg_supported())
++            }
+             CL_DEVICE_NUMERIC_VERSION => v.write::<cl_version>(dev.cl_version.into()),
+             CL_DEVICE_OPENCL_C_ALL_VERSIONS => v.write::<&[cl_name_version]>(&dev.clc_versions),
+             CL_DEVICE_OPENCL_C_FEATURES => v.write::<&[cl_name_version]>(&dev.clc_features),
+@@ -374,7 +391,9 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+                 dev.screen().driver_uuid().unwrap_or_default(),
+             ),
+             CL_DRIVER_VERSION => v.write::<&CStr>(unsafe { CStr::from_ptr(mesa_version_string()) }),
+-            CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT => v.write::<bool>(false),
++            CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT => {
++                v.write::<bool>(dev.wg_collectives_supported())
++            }
+             // CL_INVALID_VALUE if param_name is not one of the supported values
+             // CL_INVALID_VALUE [...] if param_name is a value that is available as an extension and the corresponding extension is not supported by the device.
+             _ => Err(CL_INVALID_VALUE),
+diff --git a/src/gallium/frontends/rusticl/api/kernel.rs b/src/gallium/frontends/rusticl/api/kernel.rs
+index 0877cb1c6ea..f8f9d5940eb 100644
+--- a/src/gallium/frontends/rusticl/api/kernel.rs
++++ b/src/gallium/frontends/rusticl/api/kernel.rs
+@@ -743,6 +743,13 @@ fn enqueue_ndrange_kernel(
+     let device_bits = q.device.address_bits();
+     let device_max = u64::MAX >> (u64::BITS - device_bits);
+ 
++    // non-uniform work-groups are allowed unless the program asks for uniform ones
++    let uniform_wg = !q.device.non_uniform_wg_supported()
++        || k.prog.build_info().uniform_work_group_size(
++            q.device,
++            matches!(k.prog.src, ProgramSourceType::Src(_)),
++        );
++
+     let mut threads = 1;
+     for i in 0..work_dim as usize {
+         let lws = local_work_size[i];
+@@ -762,7 +769,7 @@ fn enqueue_ndrange_kernel(
+         // CL_INVALID_WORK_GROUP_SIZE if the work-group size must be uniform and the
+         // local_work_size is not NULL, [...] if the global_work_size is not evenly divisible by
+         // the local_work_size.
+-        if lws != 0 && gws % lws != 0 {
++        if lws != 0 && gws % lws != 0 && uniform_wg {
+             return Err(CL_INVALID_WORK_GROUP_SIZE);
+         }
+ 
+diff --git a/src/gallium/frontends/rusticl/api/program.rs b/src/gallium/frontends/rusticl/api/program.rs
+index 6dd5f4b7b5a..d4b06b7681b 100644
+--- a/src/gallium/frontends/rusticl/api/program.rs
++++ b/src/gallium/frontends/rusticl/api/program.rs
+@@ -102,7 +102,9 @@ unsafe impl CLInfoObj<cl_program_build_info, cl_device_id> for cl_program {
+         let dev = Device::ref_from_raw(d)?;
+         match q {
+             CL_PROGRAM_BINARY_TYPE => v.write::<cl_program_binary_type>(prog.bin_type(dev)),
+-            CL_PROGRAM_BUILD_GLOBAL_VARIABLE_TOTAL_SIZE => v.write::<usize>(0),
++            CL_PROGRAM_BUILD_GLOBAL_VARIABLE_TOTAL_SIZE => {
++                v.write::<usize>(prog.build_info().global_variable_total_size(dev))
++            }
+             CL_PROGRAM_BUILD_LOG => v.write::<&CStr>(prog.build_info().log(dev)),
+             CL_PROGRAM_BUILD_OPTIONS => v.write::<&CStr>(prog.build_info().options(dev)),
+             CL_PROGRAM_BUILD_STATUS => v.write::<cl_build_status>(prog.status(dev)),
+diff --git a/src/gallium/frontends/rusticl/core/device.rs b/src/gallium/frontends/rusticl/core/device.rs
+index bf59f77e65e..268f93527c0 100644
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -693,6 +693,19 @@ impl DeviceBase {
+             add_feat(1, 0, 0, "__opencl_c_generic_address_space");
+         }
+ 
++        // C11 atomics with every memory order and scope (CL_DEVICE_ATOMIC_MEMORY_CAPABILITIES)
++        add_feat(1, 0, 0, "__opencl_c_atomic_order_acq_rel");
++        add_feat(1, 0, 0, "__opencl_c_atomic_order_seq_cst");
++        add_feat(1, 0, 0, "__opencl_c_atomic_scope_device");
++        add_feat(1, 0, 0, "__opencl_c_atomic_scope_all_devices");
++
++        add_feat(1, 0, 0, "__opencl_c_program_scope_global_variables");
++
++        if self.wg_collectives_supported() {
++            add_cap(SpvCapability::SpvCapabilityGroups);
++            add_feat(1, 0, 0, "__opencl_c_work_group_collective_functions");
++        }
++
+         if self.fp64_supported() {
+             add_cap(SpvCapability::SpvCapabilityFloat64);
+             add_ext(1, 0, 0, "cl_khr_fp64");
+@@ -880,6 +893,24 @@ impl DeviceBase {
+         self.address_bits() == 64 && self.screen.compute_caps().shared_scratch_global_addr
+     }
+ 
++    /// Work-group collective functions, lowered in the shader through shared memory, barriers and
++    /// shared atomics by spirv_to_nir (cl_max_workgroup_invocations).
++    /// Non-uniform work-groups: the last work-groups of a dimension run as their own dispatches
++    /// (Kernel::launch_with_args).
++    pub fn non_uniform_wg_supported(&self) -> bool {
++        true
++    }
++
++    /// Program-scope global variables: one buffer per program and device, 64 KiB at most as the
++    /// Arm blob reports (and the OpenCL minimum).
++    pub fn max_global_variable_size(&self) -> usize {
++        64 * 1024
++    }
++
++    pub fn wg_collectives_supported(&self) -> bool {
++        true
++    }
++
+     pub fn const_max_size(&self) -> cl_ulong {
+         min(
+             // Needed to fix the `api min_max_constant_buffer_size` CL CTS test as it can't really
+@@ -1390,7 +1421,12 @@ impl DeviceBase {
+         clc_optional_features {
+             atomic_fp32_add: self.has_atomic_float_add(),
+             atomic_fp32_minmax: self.has_atomic_float_minmax(),
++            atomic_order_acq_rel: true,
++            atomic_order_seq_cst: true,
++            atomic_scope_device: true,
++            atomic_scope_all_devices: true,
+             extended_bit_ops: true,
++            program_scope_global_variables: true,
+             fp16: self.fp16_supported(),
+             fp64: self.fp64_supported(),
+             generic_address_space: self.generic_address_space_supported(),
+@@ -1412,6 +1448,7 @@ impl DeviceBase {
+             subgroups_rotate: self.subgroup_rotate_supported(),
+             subgroups_shuffle: self.subgroup_shuffle_supported(),
+             subgroups_shuffle_relative: self.subgroup_shuffle_relative_supported(),
++            work_group_collective_functions: self.wg_collectives_supported(),
+             ..Default::default()
+         }
+     }
+@@ -1458,6 +1495,11 @@ impl DeviceBase {
+             address_bits: self.address_bits(),
+             float_controls: spirv_float_controls,
+             flat_generic: self.generic_address_space_supported(),
++            max_workgroup_invocations: if self.wg_collectives_supported() {
++                self.max_threads_per_block() as u32
++            } else {
++                0
++            },
+         }
+     }
+ 
+diff --git a/src/gallium/frontends/rusticl/core/kernel.rs b/src/gallium/frontends/rusticl/core/kernel.rs
+index bd62c7da79d..d75bfd1c8a5 100644
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -145,6 +145,9 @@ enum CompiledKernelArgType {
+     WorkGroupOffsets,
+     NumWorkgroups,
+     SharedSize,
++    EnqueuedLocalSize,
++    /// The buffer of the program-scope global variables, with their initial values
++    ProgramGlobals(Arc<Vec<u8>>),
+ }
+ 
+ #[derive(Hash, PartialEq, Eq, Clone)]
+@@ -276,11 +279,11 @@ impl CompiledKernelArg {
+             for arg in args {
+                 blob_write_uint32(blob, arg.offset as u32);
+                 blob_write_uint8(blob, arg.dead.into());
+-                match arg.kind {
++                match &arg.kind {
+                     CompiledKernelArgType::ConstantBuffer => blob_write_uint8(blob, 0),
+                     CompiledKernelArgType::GlobalWorkOffsets => blob_write_uint8(blob, 1),
+                     CompiledKernelArgType::PrintfBuffer => blob_write_uint8(blob, 2),
+-                    CompiledKernelArgType::InlineSampler((addr_mode, filter_mode, norm)) => {
++                    &CompiledKernelArgType::InlineSampler((addr_mode, filter_mode, norm)) => {
+                         blob_write_uint8(blob, 3);
+                         blob_write_uint8(blob, norm.into());
+                         blob_write_uint32(blob, addr_mode);
+@@ -293,7 +296,13 @@ impl CompiledKernelArg {
+                     CompiledKernelArgType::NumWorkgroups => blob_write_uint8(blob, 8),
+                     CompiledKernelArgType::GlobalWorkSize => blob_write_uint8(blob, 9),
+                     CompiledKernelArgType::SharedSize => blob_write_uint8(blob, 11),
+-                    CompiledKernelArgType::APIArg(idx) => {
++                    CompiledKernelArgType::EnqueuedLocalSize => blob_write_uint8(blob, 12),
++                    CompiledKernelArgType::ProgramGlobals(init) => {
++                        blob_write_uint8(blob, 13);
++                        blob_write_uint32(blob, init.len() as u32);
++                        blob_write_bytes(blob, init.as_ptr().cast(), init.len())
++                    }
++                    &CompiledKernelArgType::APIArg(idx) => {
+                         blob_write_uint8(blob, 10);
+                         blob_write_uint32(blob, idx as u32)
+                     }
+@@ -328,6 +337,17 @@ impl CompiledKernelArg {
+                     8 => CompiledKernelArgType::NumWorkgroups,
+                     9 => CompiledKernelArgType::GlobalWorkSize,
+                     11 => CompiledKernelArgType::SharedSize,
++                    12 => CompiledKernelArgType::EnqueuedLocalSize,
++                    13 => {
++                        let len = blob_read_uint32(blob) as usize;
++                        let ptr = blob_read_bytes(blob, len);
++                        if ptr.is_null() {
++                            return None;
++                        }
++                        CompiledKernelArgType::ProgramGlobals(Arc::new(
++                            slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec(),
++                        ))
++                    }
+                     10 => {
+                         let idx = blob_read_uint32(blob) as usize;
+                         CompiledKernelArgType::APIArg(idx)
+@@ -461,6 +481,18 @@ impl Index<NirKernelVariant> for NirKernelBuilds {
+ }
+ 
+ impl NirKernelBuilds {
++    /// Size of the program-scope global variables of the program of this kernel
++    pub fn program_globals_size(&self) -> usize {
++        self.default_build
++            .compiled_args
++            .iter()
++            .find_map(|a| match &a.kind {
++                CompiledKernelArgType::ProgramGlobals(init) => Some(init.len()),
++                _ => None,
++            })
++            .unwrap_or(0)
++    }
++
+     fn new(default_build: NirKernelBuild, optimized: Option<NirKernelBuild>) -> Self {
+         Self {
+             default_build: default_build,
+@@ -731,6 +763,10 @@ fn compile_nir_to_args(
+ 
+     nir_pass!(nir, rusticl_insert_libclc_config);
+ 
++    if nir.has_global_pointer_initializers() {
++        return Err(c"program-scope variables initialized with addresses are not supported");
++    }
++
+     nir.inline(lib_clc);
+     nir = nir
+         .cleanup_functions()
+@@ -740,6 +776,15 @@ fn compile_nir_to_args(
+ 
+     nir_pass!(nir, nir_dedup_inline_samplers);
+ 
++    // work-group collectives: needs structured control flow, so after inlining
++    if dev.wg_collectives_supported() {
++        nir_pass!(
++            nir,
++            rusticl_lower_wg_collectives,
++            dev.max_threads_per_block() as u32
++        );
++    }
++
+     let printf_opts = nir_lower_printf_options {
+         max_buffer_size: dev.printf_buffer_size() as u32,
+         ..Default::default()
+@@ -885,6 +930,12 @@ fn compile_nir_variant(
+     if variant != NirKernelVariant::Optimized {
+         compute_options.set_has_base_global_invocation_id(true);
+         compute_options.set_has_base_workgroup_id(true);
++        // non-uniform work-groups run only with this variant: the global id uses the enqueued
++        // work-group size, which the last work-groups of a dimension do not have
++        compute_options.set_has_enqueued_workgroup_size(true);
++        nir_pass!(nir, rusticl_lower_non_uniform_ids);
++        // a fixed (required) work-group size would hide the size of those work-groups
++        nir.set_workgroup_size_variable();
+     }
+     nir_pass!(nir, nir_lower_compute_system_values, &compute_options);
+     nir.gather_info();
+@@ -940,6 +991,16 @@ fn compile_nir_variant(
+         );
+     }
+ 
++    if nir.reads_sysval(gl_system_value::SYSTEM_VALUE_ENQUEUED_WORKGROUP_SIZE) {
++        add_var(
++            nir,
++            &mut lower_state.enqueued_local_size_loc,
++            CompiledKernelArgType::EnqueuedLocalSize,
++            unsafe { glsl_vector_type(glsl_base_type::GLSL_TYPE_UINT, 3) },
++            c"enqueued_local_size",
++        );
++    }
++
+     if nir.reads_sysval(gl_system_value::SYSTEM_VALUE_NUM_WORKGROUPS) {
+         add_var(
+             nir,
+@@ -959,6 +1020,22 @@ fn compile_nir_variant(
+             c"constant_buffer_addr",
+         );
+     }
++    // program-scope global variables: the initial values (filled in below, once laid out) travel
++    // with the kernel build (also through the disk cache); the buffer is created once per program
++    // and device, at the first launch (Program::globals_buffer)
++    let has_globals = nir
++        .variables_with_mode(nir_variable_mode::nir_var_mem_global)
++        .next()
++        .is_some();
++    if has_globals {
++        add_var(
++            nir,
++            &mut lower_state.program_globals_loc,
++            CompiledKernelArgType::ProgramGlobals(Arc::default()),
++            address_bits_ptr_type,
++            c"program_globals_addr",
++        );
++    }
+     if nir.has_printf() {
+         add_var(
+             nir,
+@@ -1024,6 +1101,16 @@ fn compile_nir_variant(
+         Some(glsl_get_cl_type_size_align),
+     );
+ 
++    // every kernel of a program has all its program-scope variables (none was removed so far), in
++    // the same order: one layout for the whole program
++    if has_globals {
++        let init = nir
++            .global_initializers()
++            .expect("pointer initializers are refused in compile_nir_to_args");
++        compiled_args[lower_state.program_globals_loc].kind =
++            CompiledKernelArgType::ProgramGlobals(Arc::new(init));
++    }
++
+     opt_nir(nir, dev, true);
+     nir_pass!(nir, nir_lower_memcpy);
+ 
+@@ -1035,6 +1122,8 @@ fn compile_nir_variant(
+     // we might have got rid of more function_temp or shared memory
+     nir.reset_scratch_size();
+     nir.reset_shared_size();
++    // nir_var_mem_generic below includes the global variables: same layout again, from 0
++    nir.reset_global_mem_size();
+     nir_pass!(
+         nir,
+         nir_remove_dead_variables,
+@@ -1749,6 +1838,7 @@ impl Kernel {
+         let work_group_size_hint = self.kernel_info.work_group_size_hint;
+         let args = self.kernel_info.args.clone();
+         let nir_kernel_builds = Arc::clone(&self.builds[dev]);
++        let prog = Arc::clone(&self.prog);
+         let mut bdas = self.bdas.clone();
+         let svms = self.svms.clone();
+ 
+@@ -1784,12 +1874,22 @@ impl Kernel {
+ 
+         let api_grid = grid;
+ 
++        // non-uniform work-groups: the work-items the local size does not divide form a last,
++        // smaller work-group in their dimension (validated by the API)
++        let mut remainder = [0u32; 3];
++        if !block.contains(&0) {
++            for i in 0..3 {
++                remainder[i] = (grid[i] % block[i] as usize) as u32;
++            }
++        }
++
+         self.optimize_local_size(dev, work_dim, &mut grid, &mut block);
+ 
+         Ok(Box::new(move |cl_ctx, ctx| {
+             let hw_max_grid = ctx.dev.max_grid_size();
+ 
+             let variant = if offsets == [0; 3]
++                && remainder == [0; 3]
+                 && grid[0] <= hw_max_grid[0]
+                 && grid[1] <= hw_max_grid[1]
+                 && grid[2] <= hw_max_grid[2]
+@@ -1801,6 +1901,15 @@ impl Kernel {
+             };
+ 
+             let nir_kernel_build = &nir_kernel_builds[variant];
++            let program_globals = nir_kernel_build
++                .compiled_args
++                .iter()
++                .find_map(|a| match &a.kind {
++                    CompiledKernelArgType::ProgramGlobals(init) => Some(init),
++                    _ => None,
++                })
++                .map(|init| prog.globals_buffer(ctx.dev, init))
++                .transpose()?;
+             let mut exec_builder =
+                 KernelExecBuilder::new(ctx.dev, nir_kernel_build.input_size, buffer_arcs.len() + 2);
+             // Set it once so we get the alignment padding right
+@@ -1959,6 +2068,9 @@ impl Kernel {
+                             }
+                         }
+                     }
++                    CompiledKernelArgType::ProgramGlobals(_) => {
++                        exec_builder.add_global(program_globals.as_ref().unwrap(), 0);
++                    }
+                     CompiledKernelArgType::ConstantBuffer => {
+                         assert!(nir_kernel_build.constant_buffer.is_some());
+                         let res = nir_kernel_build.constant_buffer.as_ref().unwrap();
+@@ -1997,8 +2109,12 @@ impl Kernel {
+                         exec_builder.add_values(&(variable_local_size as u32).to_ne_bytes());
+                     }
+                     CompiledKernelArgType::NumWorkgroups => {
+-                        let grid = [grid[0] as u32, grid[1] as u32, grid[2] as u32];
+-                        exec_builder.add_values(unsafe { as_byte_slice(&grid) });
++                        let n: [u32; 3] =
++                            std::array::from_fn(|i| (grid[i] + (remainder[i] != 0) as usize) as u32);
++                        exec_builder.add_values(unsafe { as_byte_slice(&n) });
++                    }
++                    CompiledKernelArgType::EnqueuedLocalSize => {
++                        exec_builder.add_values(unsafe { as_byte_slice(&block) });
+                     }
+                 }
+             }
+@@ -2059,32 +2175,59 @@ impl Kernel {
+ 
+             ctx.memory_barrier(read_barriers);
+ 
+-            for z in 0..grid[2].div_ceil(hw_max_grid[2]) {
+-                for y in 0..grid[1].div_ceil(hw_max_grid[1]) {
+-                    for x in 0..grid[0].div_ceil(hw_max_grid[0]) {
+-                        let this_offsets =
+-                            [x * hw_max_grid[0], y * hw_max_grid[1], z * hw_max_grid[2]];
+-
+-                        // Each iteration we need to update the kernel side workgroup id offsets.
+-                        exec_builder.set_workgroup_id_offset(this_offsets);
+-
+-                        let this_grid = [
+-                            cmp::min(hw_max_grid[0], grid[0] - hw_max_grid[0] * x) as u32,
+-                            cmp::min(hw_max_grid[1], grid[1] - hw_max_grid[1] * y) as u32,
+-                            cmp::min(hw_max_grid[2], grid[2] - hw_max_grid[2] * z) as u32,
+-                        ];
+-
+-                        ctx.update_cb0(exec_builder.input())?;
+-                        ctx.launch_grid(
+-                            work_dim,
+-                            block,
+-                            this_grid,
+-                            variable_local_size as u32,
+-                            &bdas,
+-                        );
+-
+-                        if Platform::dbg().sync_every_event {
+-                            ctx.flush().wait();
++            // Per dimension the full work-groups, then the last smaller one of a non-uniform
++            // NDRange as (work-group offset, count, block size): up to 8 dispatches, as the Arm
++            // blob splits the job.
++            let parts: [Vec<(usize, usize, u32)>; 3] = std::array::from_fn(|i| {
++                let mut p = Vec::with_capacity(2);
++                if grid[i] > 0 {
++                    p.push((0, grid[i], block[i]));
++                }
++                if remainder[i] != 0 {
++                    p.push((grid[i], 1, remainder[i]));
++                }
++                p
++            });
++
++            for &(oz, nz, bz) in &parts[2] {
++                for &(oy, ny, by) in &parts[1] {
++                    for &(ox, nx, bx) in &parts[0] {
++                        let this_block = [bx, by, bz];
++                        let part_grid = [nx, ny, nz];
++                        let part_offset = [ox, oy, oz];
++                        for z in 0..nz.div_ceil(hw_max_grid[2]) {
++                            for y in 0..ny.div_ceil(hw_max_grid[1]) {
++                                for x in 0..nx.div_ceil(hw_max_grid[0]) {
++                                    let chunk = [x, y, z];
++                                    let this_offsets: [usize; 3] = std::array::from_fn(|i| {
++                                        part_offset[i] + chunk[i] * hw_max_grid[i]
++                                    });
++
++                                    // Each iteration we need to update the kernel side workgroup
++                                    // id offsets.
++                                    exec_builder.set_workgroup_id_offset(this_offsets);
++
++                                    let this_grid: [u32; 3] = std::array::from_fn(|i| {
++                                        cmp::min(
++                                            hw_max_grid[i],
++                                            part_grid[i] - hw_max_grid[i] * chunk[i],
++                                        ) as u32
++                                    });
++
++                                    ctx.update_cb0(exec_builder.input())?;
++                                    ctx.launch_grid(
++                                        work_dim,
++                                        this_block,
++                                        this_grid,
++                                        variable_local_size as u32,
++                                        &bdas,
++                                    );
++
++                                    if Platform::dbg().sync_every_event {
++                                        ctx.flush().wait();
++                                    }
++                                }
++                            }
+                         }
+                     }
+                 }
+diff --git a/src/gallium/frontends/rusticl/core/program.rs b/src/gallium/frontends/rusticl/core/program.rs
+index de2ef0c4dbf..e24b04ca118 100644
+--- a/src/gallium/frontends/rusticl/core/program.rs
++++ b/src/gallium/frontends/rusticl/core/program.rs
+@@ -13,6 +13,8 @@ use crate::impl_cl_type_trait;
+ use mesa_rust::compiler::clc::spirv::SPIRVBin;
+ use mesa_rust::compiler::clc::*;
+ use mesa_rust::compiler::nir::*;
++use mesa_rust::pipe::resource::*;
++use mesa_rust::pipe::screen::ResourceType;
+ use mesa_rust::util::disk_cache::*;
+ use mesa_rust_gen::*;
+ use mesa_rust_util::string::CStrExt;
+@@ -94,6 +96,8 @@ pub struct Program {
+     pub devs: Vec<&'static Device>,
+     pub src: ProgramSourceType,
+     build: Mutex<ProgramBuild>,
++    /// The buffers of the program-scope global variables, one per device
++    globals: Mutex<HashMap<&'static Device, Arc<PipeResourceOwned>>>,
+ }
+ 
+ impl_cl_type_trait!(cl_program, Program, CL_INVALID_PROGRAM);
+@@ -199,6 +203,27 @@ impl ProgramBuild {
+         &self.dev_build(dev).options.raw_string
+     }
+ 
++    /// The work-group size must be uniform: the program was built with -cl-uniform-work-group-size
++    /// or for OpenCL C 1.x (explicitly, or by default from source).
++    pub fn uniform_work_group_size(&self, dev: &Device, from_source: bool) -> bool {
++        let o = &self.dev_build(dev).options;
++        o.uniform_work_group_size
++            || match o.clc_target {
++                Some(v) => v < CLVersion::Cl2_0,
++                None => from_source && dev.clc_version < CLVersion::Cl2_0,
++            }
++    }
++
++    /// CL_PROGRAM_BUILD_GLOBAL_VARIABLE_TOTAL_SIZE: every kernel has all program-scope variables
++    pub fn global_variable_total_size(&self, dev: &Device) -> usize {
++        self.dev_build(dev)
++            .kernels
++            .values()
++            .map(|k| k.program_globals_size())
++            .max()
++            .unwrap_or(0)
++    }
++
+     pub fn log(&self, dev: &Device) -> &CStr {
+         &self.dev_build(dev).log
+     }
+@@ -282,6 +307,7 @@ struct ParsedCompileOptions {
+     raw_string: CString,
+     clc_target: Option<CLVersion>,
+     create_lib: bool,
++    uniform_work_group_size: bool,
+ }
+ 
+ impl ParsedCompileOptions {
+@@ -354,7 +380,6 @@ impl CompileOptions {
+                 | "-cl-unsafe-math-optimizations"
+                 | "-cl-finite-math-only"
+                 | "-cl-fast-relaxed-math"
+-                | "-cl-uniform-work-group-size"
+                 // Warning Options
+                 | "-w"
+                 | "-Werror"
+@@ -373,6 +398,10 @@ impl CompileOptions {
+                 "-cl-std=CL2.0" => parsed_options.clc_target = Some(CLVersion::Cl2_0),
+                 "-cl-std=CL3.0" => parsed_options.clc_target = Some(CLVersion::Cl3_0),
+                 "-cl-std=CL3.1" => parsed_options.clc_target = Some(CLVersion::Cl3_1),
++                "-cl-uniform-work-group-size" => {
++                    parsed_options.uniform_work_group_size = true;
++                    strings.push(CString::new(token).unwrap());
++                }
+                 "-cl-denorms-are-zero" => {
+                     strings.push(c"-fdenormal-fp-math=positive-zero".to_owned());
+                 }
+@@ -502,6 +531,7 @@ impl Program {
+     pub fn new(context: Arc<Context>, src: CString) -> Arc<Program> {
+         Arc::new(Self {
+             base: CLObjectBase::new(RusticlTypes::Program),
++            globals: Mutex::default(),
+             build: Mutex::new(ProgramBuild {
+                 builds_by_device: Self::create_default_builds(&context.devs),
+                 spec_constants: HashMap::new(),
+@@ -620,6 +650,7 @@ impl Program {
+             context: context,
+             devs: devs,
+             src: ProgramSourceType::Binary,
++            globals: Mutex::default(),
+             build: Mutex::new(build),
+         }))
+     }
+@@ -635,6 +666,7 @@ impl Program {
+             devs: devs,
+             context: context,
+             src: ProgramSourceType::Il(SPIRVBin::from_bin(spirv)),
++            globals: Mutex::default(),
+             build: Mutex::new(ProgramBuild {
+                 builds_by_device: builds,
+                 spec_constants: HashMap::new(),
+@@ -648,6 +680,37 @@ impl Program {
+         Self::from_spirv_with_devs(context.devs.clone(), context, spirv)
+     }
+ 
++    /// The buffer of the program-scope global variables on dev, created with their initial values
++    /// at the first launch of a kernel of the program.
++    pub fn globals_buffer(
++        &self,
++        dev: &'static Device,
++        init: &[u8],
++    ) -> CLResult<Arc<PipeResourceOwned>> {
++        let mut globals = self.globals.lock().unwrap();
++        if let Some(res) = globals.get(dev) {
++            if res.width() as usize == init.len() {
++                return Ok(Arc::clone(res));
++            }
++        }
++
++        let res = dev
++            .screen()
++            .resource_create_buffer(
++                init.len() as u32,
++                ResourceType::Normal,
++                PIPE_BIND_GLOBAL,
++                0,
++            )
++            .ok_or(CL_OUT_OF_RESOURCES)?;
++        dev.helper_ctx()
++            .exec(|ctx| ctx.buffer_subdata(&res, 0, init.as_ptr().cast(), init.len() as u32))
++            .wait();
++        let res = Arc::new(res);
++        globals.insert(dev, Arc::clone(&res));
++        Ok(res)
++    }
++
+     pub fn build_info(&self) -> MutexGuard<'_, ProgramBuild> {
+         self.build.lock().unwrap()
+     }
+@@ -961,6 +1024,7 @@ impl Program {
+             context: context,
+             devs: devices.clone(),
+             src: ProgramSourceType::Linked,
++            globals: Mutex::default(),
+             build: Mutex::new(build),
+         });
+ 
+diff --git a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+index 669fb00ea39..433e797055c 100644
+--- a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
++++ b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+@@ -103,6 +103,8 @@ pub struct SPIRVToNirOptions<'a> {
+     /// Generic pointers as flat 64-bit global addresses: shared and function memory pointers are
+     /// global addresses as well (see `pipe_compute_caps::shared_scratch_global_addr`).
+     pub flat_generic: bool,
++    /// Non-zero: lower work-group collectives in the shader for workgroups of up to this size.
++    pub max_workgroup_invocations: u32,
+ }
+ 
+ impl SPIRVBin {
+@@ -327,6 +329,7 @@ impl SPIRVBin {
+             clc_shader: clc_shader,
+             float_controls_execution_mode: options.float_controls.0,
+             printf: true,
++            cl_max_workgroup_invocations: options.max_workgroup_invocations,
+             capabilities: options.caps,
+             constant_addr_format: global_addr_format,
+             global_addr_format: global_addr_format,
+diff --git a/src/gallium/frontends/rusticl/mesa/compiler/nir.rs b/src/gallium/frontends/rusticl/mesa/compiler/nir.rs
+index 629f7d6c4fc..36dc42a8acb 100644
+--- a/src/gallium/frontends/rusticl/mesa/compiler/nir.rs
++++ b/src/gallium/frontends/rusticl/mesa/compiler/nir.rs
+@@ -357,6 +357,12 @@ impl NirShader {
+         unsafe { (*self.nir.as_ptr()).scratch_size }
+     }
+ 
++    pub fn reset_global_mem_size(&mut self) {
++        unsafe {
++            (*self.nir.as_ptr()).global_mem_size = 0;
++        }
++    }
++
+     pub fn reset_shared_size(&mut self) {
+         unsafe {
+             (*self.nir.as_ptr()).info.shared_size = 0;
+@@ -388,6 +394,13 @@ impl NirShader {
+         nir.info.workgroup_size = size;
+     }
+ 
++    /// Forget a fixed workgroup size: the size comes from the dispatch.
++    pub fn set_workgroup_size_variable(&mut self) {
++        let nir = unsafe { self.nir.as_mut() };
++        nir.info.set_workgroup_size_variable(true);
++        nir.info.workgroup_size = [0; 3];
++    }
++
+     pub fn workgroup_size_variable(&self) -> bool {
+         unsafe { self.nir.as_ref() }.info.workgroup_size_variable()
+     }
+@@ -472,6 +485,23 @@ impl NirShader {
+         result
+     }
+ 
++    /// Size of the program-scope global variables (after nir_lower_vars_to_explicit_types).
++    pub fn global_mem_size(&self) -> u32 {
++        unsafe { self.nir.as_ref().global_mem_size }
++    }
++
++    /// Initial values of the program-scope global variables, None if a variable has an
++    /// initializer that is the address of another variable (not supported).
++    pub fn has_global_pointer_initializers(&self) -> bool {
++        unsafe { rusticl_has_global_pointer_initializers(self.nir.as_ptr()) }
++    }
++
++    pub fn global_initializers(&mut self) -> Option<Vec<u8>> {
++        let mut buf = vec![0u8; self.global_mem_size() as usize];
++        unsafe { rusticl_gather_global_initializers(self.nir.as_ptr(), buf.as_mut_ptr().cast()) }
++            .then_some(buf)
++    }
++
+     pub fn get_constant_buffer(&self) -> &[u8] {
+         unsafe {
+             let nir = self.nir.as_ref();
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.c b/src/gallium/frontends/rusticl/rusticl_nir.c
+index 049528adf4a..dbe056840fb 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -77,6 +77,12 @@ rusticl_lower_intrinsics_instr(
+         return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->global_size_loc));
+     case nir_intrinsic_load_num_workgroups:
+         return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->num_workgroups_loc));
++    case nir_intrinsic_load_enqueued_workgroup_size:
++        return nir_u2uN(b, nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->enqueued_local_size_loc)),
++                        intrins->def.bit_size);
++    case nir_intrinsic_load_global_base_ptr:
++        /* program-scope global variables: the buffer of the program */
++        return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->program_globals_loc));
+     case nir_intrinsic_load_constant_base_ptr:
+         return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->const_buf_loc));
+     case nir_intrinsic_load_printf_buffer_address:
+@@ -466,3 +472,244 @@ rusticl_lower_shared_scratch_vars_to_global(nir_shader *nir)
+       nir_fixup_deref_modes(nir);
+    return progress;
+ }
++
++/* OpenCL work-group collectives (the workgroup_* intrinsics from spirv_to_nir),
++ * lowered in the shader the way the Arm Mali blob does them (decoded from its
++ * G31 binaries):
++ *  - 32-bit integer reductions (and so work_group_all/any): one shared word per
++ *    call, set to the identity by invocation 0, combined with shared atomics
++ *    between barriers;
++ *  - work_group_broadcast: one shared slot, written by the source invocation;
++ *  - scans and the other reductions: every invocation stores its value to a
++ *    shared array (one per bit size, max_invocations long) and folds the part
++ *    of it it needs, all in the same order, so a reduction gives every
++ *    invocation the same result.
++ * Every collective starts with a barrier, so its slot and the array may be
++ * reused right after it (in a loop, or by the next collective).
++ */
++struct wg_collectives_state {
++   unsigned max_invocations;
++   nir_variable *arrays[4];
++};
++
++static void
++wg_barrier(nir_builder *b)
++{
++   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
++               .memory_scope = SCOPE_WORKGROUP,
++               .memory_semantics = NIR_MEMORY_ACQ_REL,
++               .memory_modes = nir_var_mem_shared);
++}
++
++static nir_def *
++wg_linear(nir_builder *b, nir_def *id, nir_def *sz)
++{
++   return nir_iadd(b, nir_channel(b, id, 0),
++                   nir_imul(b, nir_channel(b, sz, 0),
++                            nir_iadd(b, nir_channel(b, id, 1),
++                                     nir_imul(b, nir_channel(b, id, 2),
++                                              nir_channel(b, sz, 1)))));
++}
++
++/* element idx of a shared array: the index has the pointer size of the deref */
++static nir_deref_instr *
++wg_elem(nir_builder *b, nir_variable *arr, nir_def *idx)
++{
++   nir_deref_instr *d = nir_build_deref_var(b, arr);
++   return nir_build_deref_array(b, d, nir_u2uN(b, idx, d->def.bit_size));
++}
++
++static nir_atomic_op
++wg_atomic_op(nir_op op)
++{
++   switch (op) {
++   case nir_op_iadd: return nir_atomic_op_iadd;
++   case nir_op_imin: return nir_atomic_op_imin;
++   case nir_op_umin: return nir_atomic_op_umin;
++   case nir_op_imax: return nir_atomic_op_imax;
++   case nir_op_umax: return nir_atomic_op_umax;
++   case nir_op_iand: return nir_atomic_op_iand;
++   case nir_op_ior:  return nir_atomic_op_ior;
++   case nir_op_ixor: return nir_atomic_op_ixor;
++   default:          return (nir_atomic_op)-1;
++   }
++}
++
++static bool
++lower_wg_collective(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct wg_collectives_state *state = data;
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_workgroup_reduce:
++   case nir_intrinsic_workgroup_inclusive_scan:
++   case nir_intrinsic_workgroup_exclusive_scan:
++   case nir_intrinsic_workgroup_broadcast:
++      break;
++   default:
++      return false;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *x = intr->src[0].ssa;
++   const unsigned bs = x->bit_size;
++   nir_def *sz = nir_load_workgroup_size(b);
++   nir_def *lid = wg_linear(b, nir_load_local_invocation_id(b), sz);
++   nir_def *res;
++
++   if (intr->intrinsic == nir_intrinsic_workgroup_broadcast) {
++      nir_variable *slot = nir_variable_create(b->shader, nir_var_mem_shared,
++                                               glsl_uintN_t_type(bs), "wg_broadcast");
++      nir_def *src = wg_linear(b, intr->src[1].ssa, sz);
++      wg_barrier(b);
++      nir_push_if(b, nir_ieq(b, lid, src));
++      nir_store_var(b, slot, x, 1);
++      nir_pop_if(b, NULL);
++      wg_barrier(b);
++      res = nir_load_var(b, slot);
++      nir_def_replace(&intr->def, res);
++      return true;
++   }
++
++   nir_op op = nir_intrinsic_reduction_op(intr);
++   nir_const_value ident_c = nir_alu_binop_identity(op, bs);
++   nir_def *ident = nir_build_imm(b, 1, bs, &ident_c);
++
++   if (intr->intrinsic == nir_intrinsic_workgroup_reduce && bs == 32 &&
++       wg_atomic_op(op) != (nir_atomic_op)-1) {
++      nir_variable *slot = nir_variable_create(b->shader, nir_var_mem_shared,
++                                               glsl_uint_type(), "wg_reduce");
++      wg_barrier(b);
++      nir_push_if(b, nir_ieq_imm(b, lid, 0));
++      nir_store_var(b, slot, ident, 1);
++      nir_pop_if(b, NULL);
++      wg_barrier(b);
++      nir_deref_atomic(b, 32, &nir_build_deref_var(b, slot)->def, x,
++                       .atomic_op = wg_atomic_op(op));
++      wg_barrier(b);
++      res = nir_load_var(b, slot);
++      nir_def_replace(&intr->def, res);
++      return true;
++   }
++
++   const unsigned si = util_logbase2(bs / 8);
++   assert(bs >= 8 && si < ARRAY_SIZE(state->arrays));
++   if (!state->arrays[si]) {
++      state->arrays[si] =
++         nir_variable_create(b->shader, nir_var_mem_shared,
++                             glsl_array_type(glsl_uintN_t_type(bs), state->max_invocations, 0),
++                             "wg_collective");
++   }
++   nir_variable *arr = state->arrays[si];
++
++   wg_barrier(b);
++   nir_store_deref(b, wg_elem(b, arr, lid), x, 1);
++   wg_barrier(b);
++
++   nir_def *end;
++   if (intr->intrinsic == nir_intrinsic_workgroup_reduce)
++      end = nir_imul(b, nir_imul(b, nir_channel(b, sz, 0), nir_channel(b, sz, 1)),
++                     nir_channel(b, sz, 2));
++   else if (intr->intrinsic == nir_intrinsic_workgroup_inclusive_scan)
++      end = nir_iadd_imm(b, lid, 1);
++   else
++      end = lid;
++
++   nir_variable *acc = nir_local_variable_create(b->impl, glsl_uintN_t_type(bs), "wg_acc");
++   nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "wg_i");
++   nir_store_var(b, acc, ident, 1);
++   nir_store_var(b, i, nir_imm_int(b, 0), 1);
++   nir_push_loop(b);
++   {
++      nir_def *iv = nir_load_var(b, i);
++      nir_break_if(b, nir_uge(b, iv, end));
++      nir_def *v = nir_load_deref(b, wg_elem(b, arr, iv));
++      nir_store_var(b, acc, nir_build_alu2(b, op, nir_load_var(b, acc), v), 1);
++      nir_store_var(b, i, nir_iadd_imm(b, iv, 1), 1);
++   }
++   nir_pop_loop(b, NULL);
++   res = nir_load_var(b, acc);
++   nir_def_replace(&intr->def, res);
++   return true;
++}
++
++bool
++rusticl_lower_wg_collectives(nir_shader *nir, unsigned max_invocations)
++{
++   struct wg_collectives_state state = { .max_invocations = max_invocations };
++   return nir_shader_intrinsics_pass(nir, lower_wg_collective, nir_metadata_none, &state);
++}
++
++/* Non-uniform work-groups: the last work-groups of a dimension that the
++ * work-group size does not divide run as their own dispatches with the
++ * remainder as block size and the work-group offset of their position (the Arm
++ * blob splits the job the same way). The global id has to use the enqueued
++ * work-group size then, not the size of the dispatch. Runs before
++ * nir_lower_compute_system_values.
++ */
++static bool
++lower_non_uniform_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_global_invocation_id &&
++       intr->intrinsic != nir_intrinsic_load_global_invocation_index)
++      return false;
++
++   const unsigned bs = intr->def.bit_size;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *group = nir_iadd(b, nir_u2uN(b, nir_load_workgroup_id(b), bs),
++                             nir_load_base_workgroup_id(b, bs));
++   nir_def *id = nir_iadd(b, nir_imul(b, group, nir_load_enqueued_workgroup_size(b, bs)),
++                          nir_u2uN(b, nir_load_local_invocation_id(b), bs));
++
++   if (intr->intrinsic == nir_intrinsic_load_global_invocation_index) {
++      /* OpenCL's global_linear_id ignores the global offset, as the id here */
++      nir_def *size = nir_load_global_size(b, bs);
++      nir_def *index = nir_imul(b, nir_channel(b, id, 2), nir_channel(b, size, 1));
++      index = nir_iadd(b, nir_channel(b, id, 1), index);
++      index = nir_imul(b, nir_channel(b, size, 0), index);
++      id = nir_iadd(b, nir_channel(b, id, 0), index);
++   }
++
++   nir_def_replace(&intr->def, id);
++   return true;
++}
++
++bool
++rusticl_lower_non_uniform_ids(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, lower_non_uniform_id,
++                                     nir_metadata_control_flow, NULL);
++}
++
++/* Program-scope global variables, laid out by nir_lower_vars_to_explicit_types
++ * (driver_location, global_mem_size, the same layout in every kernel of a
++ * program): writes their initial values to dst (global_mem_size bytes),
++ * zero for variables without an initializer. Pointer initializers (addresses
++ * of other variables) are not supported: returns false then.
++ */
++bool
++rusticl_gather_global_initializers(nir_shader *nir, void *dst)
++{
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_global) {
++      if (var->pointer_initializer)
++         return false;
++      if (!var->constant_initializer) {
++         nir_constant *zero = rzalloc(nir, nir_constant);
++         zero->is_null_constant = true;
++         var->constant_initializer = zero;
++      }
++   }
++   memset(dst, 0, nir->global_mem_size);
++   nir_gather_explicit_io_initializers(nir, dst, nir->global_mem_size, nir_var_mem_global);
++   return true;
++}
++
++bool
++rusticl_has_global_pointer_initializers(nir_shader *nir)
++{
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_global) {
++      if (var->pointer_initializer)
++         return true;
++   }
++   return false;
++}
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.h b/src/gallium/frontends/rusticl/rusticl_nir.h
+index 4a1d9d109bd..54c0bbd6b98 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -17,6 +17,8 @@ struct rusticl_lower_state {
+     size_t work_dim_loc;
+     size_t num_workgroups_loc;
+     size_t shared_size_loc;
++    size_t enqueued_local_size_loc;
++    size_t program_globals_loc;
+ };
+ 
+ bool rusticl_lower_intrinsics(nir_shader *nir, struct rusticl_lower_state *state);
+@@ -26,3 +28,7 @@ bool rusticl_has_mode_checks(nir_shader *nir);
+ bool rusticl_lower_shared_scratch_vars_to_global(nir_shader *nir);
+ bool rusticl_lower_local_args_to_global(nir_shader *nir, const bool *is_local, unsigned count);
+ bool rusticl_lower_global_to_shared_scratch(nir_shader *nir);
++bool rusticl_lower_wg_collectives(nir_shader *nir, unsigned max_invocations);
++bool rusticl_lower_non_uniform_ids(nir_shader *nir);
++bool rusticl_gather_global_initializers(nir_shader *nir, void *dst);
++bool rusticl_has_global_pointer_initializers(nir_shader *nir);

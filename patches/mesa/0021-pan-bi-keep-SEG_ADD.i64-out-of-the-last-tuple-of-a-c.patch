@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 01:11:49 +0000
+Subject: [PATCH] pan/bi: keep SEG_ADD.i64 out of the last tuple of a clause
+
+SEG_ADD.i64 has one destination, but the scheduler lowers it to *SEG_ADD
+and +SEG_ADD in the same tuple, which write two registers. The last
+tuple of a clause can only write one register (its writes are encoded
+in the first tuple's register block), so a SEG_ADD.i64 scheduled there
+hit "assert(!(mode & 0x8))" in bi_pack_registers. Treat it like the
+instructions with two destinations in bi_must_not_last().
+
+Seen with a generic-pointer kernel whose first block only computes the
+flat address of local memory.
+
+Generated-by: LLM
+---
+ src/panfrost/compiler/bifrost/bifrost/bi_schedule.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+index 665716c1b5d..c0ac61dd970 100644
+--- a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
++++ b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+@@ -621,6 +621,11 @@ bi_can_add(bi_instr *ins)
+ static bool
+ bi_must_not_last(bi_instr *ins)
+ {
++   /* SEG_ADD.i64 has one destination but is lowered to *SEG_ADD and
++    * +SEG_ADD in the same tuple, writing two registers */
++   if (ins->op == BI_OPCODE_SEG_ADD_I64)
++      return true;
++
+    return (ins->nr_dests >= 2) && (ins->op != BI_OPCODE_TEXC_DUAL);
+ }
+ 

@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 01:46:07 +0000
+Subject: [PATCH] drm-shim: honour the mmap() address, panfrost SAME_VA in the
+ noop shim
+
+mmap() on a shim fd dropped the caller's address, so MAP_FIXED mappings
+landed anywhere. Pass it through (drm_shim_mmap_at()). The panfrost noop
+shim reports a 4-8 GiB SAME_VA range and returns no GPU offset for
+PANFROST_BO_SAME_VA BOs, so OpenCL SVM can be exercised on the host.
+
+Generated-by: LLM
+---
+ src/drm-shim/device.c                 | 10 +++++++++-
+ src/drm-shim/drm_shim.c               |  4 ++--
+ src/drm-shim/drm_shim.h               |  2 ++
+ src/panfrost/drm-shim/panfrost_noop.c |  9 ++++++++-
+ 4 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/drm-shim/device.c b/src/drm-shim/device.c
+index a18a025bc4c..789adaeeef1 100644
+--- a/src/drm-shim/device.c
++++ b/src/drm-shim/device.c
+@@ -460,6 +460,14 @@ drm_shim_init_iomem_region(off64_t offset, size_t size,
+ void *
+ drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
+               int fd, off64_t offset)
++{
++   return drm_shim_mmap_at(shim_fd, NULL, length, prot, flags, fd, offset);
++}
++
++/* Same, honouring the caller's address (hint or MAP_FIXED). */
++void *
++drm_shim_mmap_at(struct shim_fd *shim_fd, void *addr, size_t length, int prot,
++                 int flags, int fd, off64_t offset)
+ {
+    if (shim_device.iomem_region.mmap &&
+        offset >= shim_device.iomem_region.start &&
+@@ -480,5 +488,5 @@ drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
+    /* The offset we pass to mmap must be aligned to the page size */
+    assert((bo->mem_addr & (shim_page_size - 1)) == 0);
+ 
+-   return mmap(NULL, length, prot, flags, shim_device.mem_fd, bo->mem_addr);
++   return mmap(addr, length, prot, flags, shim_device.mem_fd, bo->mem_addr);
+ }
+diff --git a/src/drm-shim/drm_shim.c b/src/drm-shim/drm_shim.c
+index 82e45a95c67..d53c8b4ac20 100644
+--- a/src/drm-shim/drm_shim.c
++++ b/src/drm-shim/drm_shim.c
+@@ -857,7 +857,7 @@ mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+ 
+    struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+    if (shim_fd)
+-      return drm_shim_mmap(shim_fd, length, prot, flags, fd, offset);
++      return drm_shim_mmap_at(shim_fd, addr, length, prot, flags, fd, offset);
+ 
+    return real_mmap(addr, length, prot, flags, fd, offset);
+ }
+@@ -869,7 +869,7 @@ mmap64(void* addr, size_t length, int prot, int flags, int fd, off64_t offset)
+ 
+    struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+    if (shim_fd)
+-      return drm_shim_mmap(shim_fd, length, prot, flags, fd, offset);
++      return drm_shim_mmap_at(shim_fd, addr, length, prot, flags, fd, offset);
+ 
+    return real_mmap64(addr, length, prot, flags, fd, offset);
+ }
+diff --git a/src/drm-shim/drm_shim.h b/src/drm-shim/drm_shim.h
+index b44138d3306..8247a48b20d 100644
+--- a/src/drm-shim/drm_shim.h
++++ b/src/drm-shim/drm_shim.h
+@@ -108,6 +108,8 @@ struct shim_fd *drm_shim_fd_lookup(int fd);
+ int drm_shim_ioctl(int fd, unsigned long request, void *arg);
+ void *drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
+                     int fd, off64_t offset);
++void *drm_shim_mmap_at(struct shim_fd *shim_fd, void *addr, size_t length,
++                       int prot, int flags, int fd, off64_t offset);
+ 
+ int drm_shim_bo_init(struct shim_bo *bo, size_t size);
+ void drm_shim_bo_get(struct shim_bo *bo);
+diff --git a/src/panfrost/drm-shim/panfrost_noop.c b/src/panfrost/drm-shim/panfrost_noop.c
+index e56676ba393..1fcc512051d 100644
+--- a/src/panfrost/drm-shim/panfrost_noop.c
++++ b/src/panfrost/drm-shim/panfrost_noop.c
+@@ -111,6 +111,12 @@ panfrost_ioctl_get_param(int fd, unsigned long request, void *arg)
+       /* default for most hardware so far */
+       gp->value = 0x00280030;
+       return 0;
++   case DRM_PANFROST_PARAM_SAME_VA_START:
++      gp->value = 1ull << 32;
++      return 0;
++   case DRM_PANFROST_PARAM_SAME_VA_END:
++      gp->value = 1ull << 33;
++      return 0;
+    case DRM_PANFROST_PARAM_MAX_THREADS:
+    case DRM_PANFROST_PARAM_THREAD_MAX_WORKGROUP_SZ:
+    case DRM_PANFROST_PARAM_THREAD_MAX_BARRIER_SZ:
+@@ -134,7 +140,8 @@ panfrost_ioctl_create_bo(int fd, unsigned long request, void *arg)
+    drm_shim_bo_init(bo, size);
+ 
+    create->handle = drm_shim_bo_get_handle(shim_fd, bo);
+-   create->offset = bo->mem_addr;
++   /* SAME_VA BOs get their GPU address with the mmap(). */
++   create->offset = create->flags & PANFROST_BO_SAME_VA ? 0 : bo->mem_addr;
+ 
+    drm_shim_bo_put(bo);
+ 

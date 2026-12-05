@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 08:37:06 +0000
+Subject: [PATCH] pan/bi: keep thread storage when private pointers are taken
+
+An OpenCL generic pointer to a private variable is the thread storage
+segment base plus the variable's offset. When every private variable is
+promoted to registers the shader has no thread storage, the segment
+starts at address 0 and the pointer is NULL for the first thread, so
+to_private() and NULL checks fail on a few work-items (CTS Generic
+Address Space: function_to_address_space, variable_to_address_space,
+casting, language_struct, language_union, compare_pointers).
+
+Reserve 16 bytes of thread storage whenever the shader reads the thread
+storage base.
+
+Generated-by: LLM
+(cherry picked from commit e3c6361b74ab5e7b8756a436b4012e4dccbcc90d)
+---
+ src/panfrost/compiler/bifrost/bifrost_compile.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 2f1147fb82e..a31446c746d 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -1656,6 +1656,15 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+       enum bi_seg seg = instr->intrinsic == nir_intrinsic_load_shared_base_ptr
+                            ? BI_SEG_WLS
+                            : BI_SEG_TL;
++
++      /* Without thread storage the TL segment starts at address 0, so a
++       * pointer to a private variable that got promoted to registers would
++       * be NULL for the first thread. Keep a little storage so it is a real
++       * address.
++       */
++      if (seg == BI_SEG_TL)
++         b->shader->info.tls_size = MAX2(b->shader->info.tls_size, 16);
++
+       bi_seg_add_i64_to(b, dst, bi_zero(), bi_zero(), false, seg);
+       bi_emit_cached_split(b, dst, 64);
+       break;

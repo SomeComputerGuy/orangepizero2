@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 13 Nov 2026 01:26:43 +0000
+Subject: [PATCH] panfrost: initialise the lock of SAME_VA BOs
+
+Generated-by: LLM
+---
+ src/gallium/drivers/panfrost/pan_bo.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 313d55a9708..303ba8d54e9 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -93,6 +93,7 @@ panfrost_bo_alloc(struct panfrost_device *dev, size_t size, uint32_t flags,
+    if (flags & PAN_BO_SAME_VA) {
+       bo->flags = flags;
+       bo->dev = dev;
++      simple_mtx_init(&bo->lock, mtx_plain);
+       return bo;
+    }
+ 

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 04:11:56 +0000
+Subject: [PATCH] spirv: copy pipe packets in chunks of up to 8 bytes
+
+A long16 packet was copied as 32 32-bit chunks; nir_opt_deref turns those
+loads from a vector into a vector load and a 32-component bitcast, which
+asserts. Up to 8 byte chunks keep every vector packet at 16 chunks or less.
+CTS Pipes then passes 55/55 on llvmpipe (with the generic address space
+forced on for the test only).
+
+Generated-by: LLM
+---
+ src/compiler/spirv/vtn_opencl.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/compiler/spirv/vtn_opencl.c b/src/compiler/spirv/vtn_opencl.c
+index fbfc1bf3eb1..32d55a96d14 100644
+--- a/src/compiler/spirv/vtn_opencl.c
++++ b/src/compiler/spirv/vtn_opencl.c
+@@ -1362,7 +1362,10 @@ vtn_pipe_copy(struct vtn_builder *b, nir_def *pipe, nir_def *index,
+    nir_def *addr = nir_iadd(nb, nir_iadd_imm(nb, pipe, VTN_PIPE_HEADER),
+                             nir_u2u64(nb, slot));
+ 
+-   unsigned chunk = 4;
++   /* at most 16 chunks of a vector packet (nir_opt_deref turns these loads
++    * of a vector into a vector load + bitcast): up to 8 bytes
++    */
++   unsigned chunk = 8;
+    while (chunk > 1 && (size % chunk || align % chunk))
+       chunk /= 2;
+    const struct glsl_type *type = glsl_uintN_t_type(chunk * 8);

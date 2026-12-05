@@ -1,0 +1,580 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 10 Nov 2026 01:46:07 +0000
+Subject: [PATCH] rusticl,panfrost: coarse-grained SVM on SAME_VA BOs
+
+OpenCL 2.0 coarse-grained buffer SVM, with the same pointer on the CPU
+and the GPU. The panfrost kernel driver (PANFROST_BO_SAME_VA, the kbase
+SAME_VA model) maps such a BO on the GPU at the address of its CPU
+mapping, in [DRM_PANFROST_PARAM_SAME_VA_START, _END), 4-8 GiB on a
+Mali-G31.
+
+- kmod: PAN_KMOD_BO_FLAG_SAME_VA and the SAME_VA range in the device
+  props; panfrost maps it to PANFROST_BO_SAME_VA when the kernel reports
+  the range, panthor refuses it.
+- panfrost: PAN_BO_SAME_VA BOs get no GPU VA at allocation, are never
+  cached or replaced, and are bound by panfrost_bo_bind_same_va(), which
+  mmap()s them MAP_FIXED at the frontend's address. alloc_vm/free_vm
+  track cut-outs of the SAME_VA range, resource_assign_vma binds the BO
+  of a PIPE_RESOURCE_FLAG_FRONTEND_VM buffer. Buffers passed as grid
+  globals (SVM pointers) are added to the batch.
+- pipe_caps.vm_cpu_shared: resource_assign_vma also maps the storage at
+  that CPU address.
+- rusticl: place the platform VM at the first size-aligned address of
+  the device range instead of giving up when the range starts above the
+  size (the panfrost range starts at 4 GiB), and treat SVM resources of
+  vm_cpu_shared devices as user memory, so the host pointer is the
+  storage and nothing is migrated.
+
+Rebased onto Mesa 26.3: the BO access flags left pan_bo.h upstream, panfrost_batch_write_rsrc() lost its stage argument, panfrost_query_raw() takes the kmod device.
+
+Generated-by: LLM
+---
+ include/drm-uapi/panfrost_drm.h               |  3 +
+ src/gallium/drivers/panfrost/pan_bo.c         | 62 +++++++++++-
+ src/gallium/drivers/panfrost/pan_bo.h         |  6 ++
+ src/gallium/drivers/panfrost/pan_cmdstream.c  |  6 ++
+ src/gallium/drivers/panfrost/pan_resource.c   | 95 ++++++++++++++++++-
+ src/gallium/drivers/panfrost/pan_screen.c     |  7 ++
+ src/gallium/drivers/panfrost/pan_screen.h     |  8 ++
+ src/gallium/frontends/rusticl/core/context.rs |  8 +-
+ .../frontends/rusticl/core/platform.rs        | 13 ++-
+ .../frontends/rusticl/mesa/pipe/resource.rs   |  8 ++
+ src/gallium/include/pipe/p_defines.h          |  3 +
+ src/panfrost/lib/kmod/pan_kmod.h              | 12 +++
+ src/panfrost/lib/kmod/panfrost_kmod.c         | 17 ++++
+ src/panfrost/lib/kmod/panthor_kmod.c          |  5 +
+ 14 files changed, 247 insertions(+), 6 deletions(-)
+
+diff --git a/include/drm-uapi/panfrost_drm.h b/include/drm-uapi/panfrost_drm.h
+index 50d5337f35e..9ac84f6e58c 100644
+--- a/include/drm-uapi/panfrost_drm.h
++++ b/include/drm-uapi/panfrost_drm.h
+@@ -130,6 +130,7 @@ struct drm_panfrost_wait_bo {
+ #define PANFROST_BO_NOEXEC	1
+ #define PANFROST_BO_HEAP	2
+ #define PANFROST_BO_WB_MMAP	4
++#define PANFROST_BO_SAME_VA	8
+ 
+ /**
+  * struct drm_panfrost_create_bo - ioctl argument for creating Panfrost BOs.
+@@ -236,6 +237,8 @@ enum drm_panfrost_param {
+ 	DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY,
+ 	DRM_PANFROST_PARAM_ALLOWED_JM_CTX_PRIORITIES,
+ 	DRM_PANFROST_PARAM_SELECTED_COHERENCY,
++	DRM_PANFROST_PARAM_SAME_VA_START,
++	DRM_PANFROST_PARAM_SAME_VA_END,
+ };
+ 
+ enum drm_panfrost_gpu_coherency {
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 995224a7924..313d55a9708 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -46,6 +46,8 @@ to_kmod_bo_flags(uint32_t flags)
+       kmod_bo_flags |= PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
+    if (flags & PAN_BO_INVISIBLE)
+       kmod_bo_flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
++   if (flags & PAN_BO_SAME_VA)
++      kmod_bo_flags |= PAN_KMOD_BO_FLAG_SAME_VA;
+ 
+    return kmod_bo_flags;
+ }
+@@ -87,6 +89,13 @@ panfrost_bo_alloc(struct panfrost_device *dev, size_t size, uint32_t flags,
+    assert(bo_slot_is_free(bo));
+    bo->kmod_bo = kmod_bo;
+ 
++   /* The GPU address comes with panfrost_bo_bind_same_va(). */
++   if (flags & PAN_BO_SAME_VA) {
++      bo->flags = flags;
++      bo->dev = dev;
++      return bo;
++   }
++
+    struct pan_kmod_vm_op vm_op = {
+       .type = PAN_KMOD_VM_OP_TYPE_MAP,
+       .va =
+@@ -134,9 +143,17 @@ panfrost_bo_free(struct panfrost_bo *bo)
+     */
+    simple_mtx_destroy(&bo->lock);
+ 
++   bool same_va = bo->flags & PAN_BO_SAME_VA;
++
+    /* BO will be freed with the sparse array, but zero to indicate free */
+    reset_bo_slot(bo);
+ 
++   /* The kernel unmaps a SAME_VA BO from the GPU with its CPU mapping. */
++   if (same_va) {
++      pan_kmod_bo_put(kmod_bo);
++      return;
++   }
++
+    struct pan_kmod_vm_op vm_op = {
+       .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+       .va =
+@@ -250,7 +267,8 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+ {
+    struct panfrost_device *dev = bo->dev;
+ 
+-   if (bo->flags & PAN_BO_SHARED || dev->debug & PAN_DBG_NO_CACHE)
++   if (bo->flags & (PAN_BO_SHARED | PAN_BO_SAME_VA) ||
++       dev->debug & PAN_DBG_NO_CACHE)
+       return false;
+ 
+    /* Must be first */
+@@ -312,6 +330,10 @@ panfrost_bo_mmap(struct panfrost_bo *bo)
+    if (bo->ptr.cpu)
+       return 0;
+ 
++   /* Only panfrost_bo_bind_same_va() may place the mapping. */
++   if (bo->flags & PAN_BO_SAME_VA)
++      return -1;
++
+    bo->ptr.cpu =
+       pan_kmod_bo_mmap(bo->kmod_bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+    if (bo->ptr.cpu == MAP_FAILED) {
+@@ -322,6 +344,40 @@ panfrost_bo_mmap(struct panfrost_bo *bo)
+    return 0;
+ }
+ 
++/* Maps a PAN_BO_SAME_VA BO at @address on the CPU, replacing whatever the
++ * caller reserved there; the kernel maps it on the GPU at the same address.
++ * @address 0 forgets the binding after the caller unmapped that range itself.
++ */
++int
++panfrost_bo_bind_same_va(struct panfrost_bo *bo, uint64_t address)
++{
++   assert(bo->flags & PAN_BO_SAME_VA);
++
++   if (!address) {
++      bo->ptr.cpu = NULL;
++      bo->ptr.gpu = 0;
++      return 0;
++   }
++
++   if (bo->ptr.cpu)
++      return bo->ptr.gpu == address ? 0 : -1;
++
++   void *ptr = pan_kmod_bo_mmap(bo->kmod_bo, PROT_READ | PROT_WRITE,
++                                MAP_SHARED | MAP_FIXED,
++                                (void *)(uintptr_t)address);
++   if (ptr == MAP_FAILED)
++      return -1;
++
++   bo->ptr.cpu = ptr;
++   bo->ptr.gpu = address;
++
++   if (bo->dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
++      pandecode_inject_mmap(bo->dev->decode_ctx, bo->ptr.gpu, bo->ptr.cpu,
++                            panfrost_bo_size(bo), NULL);
++
++   return 0;
++}
++
+ static void
+ panfrost_bo_munmap(struct panfrost_bo *bo)
+ {
+@@ -366,6 +422,10 @@ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+    if (flags & PAN_BO_GROWABLE)
+       assert(flags & PAN_BO_INVISIBLE);
+ 
++   /* SAME_VA BOs are never cached, and mapped by the binding. */
++   if (flags & PAN_BO_SAME_VA)
++      flags |= PAN_BO_DELAY_MMAP;
++
+    /* Ideally, we get a BO that's ready in the cache, or allocate a fresh
+     * BO. If allocation fails, we can try waiting for something in the
+     * cache. But if there's no nothing suitable, we should flush the cache
+diff --git a/src/gallium/drivers/panfrost/pan_bo.h b/src/gallium/drivers/panfrost/pan_bo.h
+index fedeb7c6c1f..8cfeb3eb3cf 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.h
++++ b/src/gallium/drivers/panfrost/pan_bo.h
+@@ -38,6 +38,11 @@
+  * PAN_BO_SHARED if the BO has not been exported yet */
+ #define PAN_BO_SHAREABLE (1 << 5)
+ 
++/* BO has no GPU address until panfrost_bo_bind_same_va() maps it on the CPU
++ * at a fixed address, which then is its GPU address too (OpenCL SVM). Never
++ * cached, never replaced by another BO. */
++#define PAN_BO_SAME_VA (1 << 6)
++
+ struct panfrost_device;
+ 
+ struct panfrost_bo {
+@@ -114,6 +119,7 @@ void panfrost_bo_unreference(struct panfrost_bo *bo);
+ struct panfrost_bo *panfrost_bo_create(struct panfrost_device *dev, size_t size,
+                                        uint32_t flags, const char *label);
+ int panfrost_bo_mmap(struct panfrost_bo *bo);
++int panfrost_bo_bind_same_va(struct panfrost_bo *bo, uint64_t address);
+ struct panfrost_bo *panfrost_bo_import(struct panfrost_device *dev, int fd);
+ int panfrost_bo_export(struct panfrost_bo *bo);
+ void panfrost_bo_cache_evict_all(struct panfrost_device *dev);
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 3b4fbdff1fa..241416905a3 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3750,6 +3750,12 @@ panfrost_launch_grid_on_batch(struct pipe_context *pipe,
+       panfrost_batch_write_rsrc(batch, buffer);
+    }
+ 
++   /* Buffers reached through raw pointers only (e.g. OpenCL SVM). */
++   for (unsigned i = 0; i < info->num_globals; i++) {
++      if (info->globals[i])
++         panfrost_batch_write_rsrc(batch, pan_resource(info->globals[i]));
++   }
++
+    if (info->indirect && !PAN_GPU_SUPPORTS_DISPATCH_INDIRECT) {
+       struct pipe_transfer *transfer;
+       uint32_t *params =
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 48937053bf3..33f6ab767a4 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1121,6 +1121,12 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
+       if (template->bind & PIPE_BIND_SHARED)
+          flags |= PAN_BO_SHAREABLE;
+ 
++      /* Placed by panfrost_resource_assign_vma(). */
++      if (template->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM) {
++         assert(template->target == PIPE_BUFFER);
++         flags |= PAN_BO_SAME_VA;
++      }
++
+       char *res_label =
+          panfrost_resource_new_label(so, so->image.props.modifier , NULL);
+       if (!res_label)
+@@ -1690,7 +1696,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+           * importer/exporter wouldn't see the change we're
+           * doing to it.
+           */
+-         if (!(bo->flags & PAN_BO_SHARED)) {
++         if (!(bo->flags & (PAN_BO_SHARED | PAN_BO_SAME_VA))) {
+             newbo =
+                panfrost_bo_create(dev, panfrost_bo_size(bo), flags, bo->label);
+          }
+@@ -2559,6 +2565,78 @@ static const struct u_transfer_vtbl transfer_vtbl = {
+    .get_stencil = panfrost_resource_get_stencil,
+ };
+ 
++/* OpenCL SVM. The kernel owns the SAME_VA range and refuses mappings that
++ * collide, so a cut-out only has to lie inside the range and not overlap
++ * another one.
++ */
++struct panfrost_vm_allocation {
++   struct pipe_vm_allocation base;
++   struct list_head link;
++};
++
++static struct pipe_vm_allocation *
++panfrost_alloc_vm(struct pipe_screen *pscreen, uint64_t start, uint64_t size)
++{
++   struct panfrost_screen *screen = pan_screen(pscreen);
++   const struct pan_kmod_dev_props *props = &screen->dev.kmod.dev->props;
++   struct panfrost_vm_allocation *alloc = NULL;
++
++   if (start < props->same_va_start || start >= props->same_va_end ||
++       size > props->same_va_end - start)
++      return NULL;
++
++   simple_mtx_lock(&screen->vm_allocs.lock);
++   list_for_each_entry(struct panfrost_vm_allocation, it,
++                       &screen->vm_allocs.list, link) {
++      if (start < it->base.start + it->base.size &&
++          it->base.start < start + size)
++         goto out;
++   }
++
++   alloc = CALLOC_STRUCT(panfrost_vm_allocation);
++   if (alloc) {
++      alloc->base.start = start;
++      alloc->base.size = size;
++      list_addtail(&alloc->link, &screen->vm_allocs.list);
++   }
++
++out:
++   simple_mtx_unlock(&screen->vm_allocs.lock);
++   return alloc ? &alloc->base : NULL;
++}
++
++static void
++panfrost_free_vm(struct pipe_screen *pscreen, struct pipe_vm_allocation *base)
++{
++   struct panfrost_screen *screen = pan_screen(pscreen);
++   struct panfrost_vm_allocation *alloc =
++      container_of(base, struct panfrost_vm_allocation, base);
++
++   simple_mtx_lock(&screen->vm_allocs.lock);
++   list_del(&alloc->link);
++   simple_mtx_unlock(&screen->vm_allocs.lock);
++   FREE(alloc);
++}
++
++/* Maps the BO at @address on the CPU (replacing the frontend's reservation
++ * there) and so on the GPU. @address 0 unbinds, after the frontend unmapped
++ * the range.
++ */
++static bool
++panfrost_resource_assign_vma(struct pipe_screen *pscreen,
++                             struct pipe_resource *prsrc, uint64_t address)
++{
++   struct panfrost_resource *rsrc = pan_resource(prsrc);
++
++   assert(prsrc->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM);
++
++   if (panfrost_bo_bind_same_va(rsrc->bo, address))
++      return false;
++
++   rsrc->plane.base = rsrc->bo->ptr.gpu;
++   return true;
++}
++
+ void
+ panfrost_resource_screen_init(struct pipe_screen *pscreen)
+ {
+@@ -2571,6 +2649,18 @@ panfrost_resource_screen_init(struct pipe_screen *pscreen)
+    pscreen->resource_get_handle = panfrost_resource_get_handle;
+    pscreen->set_resource_label = panfrost_set_resource_label;
+    pscreen->resource_get_param = panfrost_resource_get_param;
++
++   if (pan_device(pscreen)->kmod.dev->props.supported_bo_flags &
++       PAN_KMOD_BO_FLAG_SAME_VA) {
++      struct panfrost_screen *screen = pan_screen(pscreen);
++
++      simple_mtx_init(&screen->vm_allocs.lock, mtx_plain);
++      list_inithead(&screen->vm_allocs.list);
++      pscreen->alloc_vm = panfrost_alloc_vm;
++      pscreen->free_vm = panfrost_free_vm;
++      pscreen->resource_assign_vma = panfrost_resource_assign_vma;
++   }
++
+    pscreen->transfer_helper = u_transfer_helper_create(
+       &transfer_vtbl,
+       U_TRANSFER_HELPER_SEPARATE_Z32S8 | U_TRANSFER_HELPER_MSAA_MAP);
+@@ -2578,6 +2668,9 @@ panfrost_resource_screen_init(struct pipe_screen *pscreen)
+ void
+ panfrost_resource_screen_destroy(struct pipe_screen *pscreen)
+ {
++   if (pscreen->alloc_vm)
++      simple_mtx_destroy(&pan_screen(pscreen)->vm_allocs.lock);
++
+    u_transfer_helper_destroy(pscreen->transfer_helper);
+ }
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index ada107b0e7f..0fef24b62d7 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -699,6 +699,13 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ 
+    struct panfrost_device *dev = &screen->dev;
+ 
++   /* OpenCL SVM: SAME_VA BOs are mapped on the GPU at their CPU address. */
++   if (dev->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_SAME_VA) {
++      caps->min_vma = dev->kmod.dev->props.same_va_start;
++      caps->max_vma = dev->kmod.dev->props.same_va_end;
++      caps->vm_cpu_shared = true;
++   }
++
+    /* Our GL 3.x implementation is WIP */
+    bool is_gl3 = dev->debug & PAN_DBG_GL3;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_screen.h b/src/gallium/drivers/panfrost/pan_screen.h
+index b04c607d99f..8153ff5e2bc 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.h
++++ b/src/gallium/drivers/panfrost/pan_screen.h
+@@ -14,8 +14,10 @@
+ #include "util/bitset.h"
+ #include "util/disk_cache.h"
+ #include "util/log.h"
++#include "util/list.h"
+ #include "util/set.h"
+ #include "util/u_blitter.h"
++#include "util/simple_mtx.h"
+ #include "util/u_dynarray.h"
+ 
+ #include "pan_device.h"
+@@ -160,6 +162,12 @@ struct panfrost_screen {
+ 
+    int force_afrc_rate;
+    uint64_t compute_core_mask;
++
++   /* OpenCL SVM cut-outs of the SAME_VA range (alloc_vm). */
++   struct {
++      simple_mtx_t lock;
++      struct list_head list;
++   } vm_allocs;
+    uint64_t fragment_core_mask;
+ 
+    struct {
+diff --git a/src/gallium/frontends/rusticl/core/context.rs b/src/gallium/frontends/rusticl/core/context.rs
+index fa30b8c0311..f948d93e116 100644
+--- a/src/gallium/frontends/rusticl/core/context.rs
++++ b/src/gallium/frontends/rusticl/core/context.rs
+@@ -385,7 +385,7 @@ impl Context {
+                 )
+             };
+ 
+-            let res = res.ok_or(CL_OUT_OF_RESOURCES)?;
++            let mut res = res.ok_or(CL_OUT_OF_RESOURCES)?;
+             if !dev.system_svm_supported() {
+                 if Platform::dbg().memory {
+                     eprintln!("assigning {address:x} to {res:?}");
+@@ -394,6 +394,12 @@ impl Context {
+                 if !dev.screen().resource_assign_vma(&res, address) {
+                     return Err(CL_OUT_OF_RESOURCES);
+                 }
++
++                // The driver mapped the resource itself at `ptr`: host and device share the
++                // storage, like a user pointer resource, so nothing ever needs migrating.
++                if dev.screen().caps().vm_cpu_shared {
++                    res.set_user();
++                }
+             }
+ 
+             buffers.insert(dev, res);
+diff --git a/src/gallium/frontends/rusticl/core/platform.rs b/src/gallium/frontends/rusticl/core/platform.rs
+index fb1c7a83cf4..eec0fabe973 100644
+--- a/src/gallium/frontends/rusticl/core/platform.rs
++++ b/src/gallium/frontends/rusticl/core/platform.rs
+@@ -206,17 +206,24 @@ impl Platform {
+         // Allocate 1/8 of the available VM. No specific reason for this limit. Might have to bump
+         // this later, but it's probably fine as there is plenty of VM available.
+         let size = NonZeroU64::new((end.get() / 8).next_power_of_two())?;
+-        if start > size {
++
++        // Place it at the first size aligned address of the range: [size, 2 * size) when the
++        // range starts at or below size, otherwise higher up (e.g. a GPU VA range that starts at
++        // 4 GiB).
++        let base = NonZeroU64::new(
++            cmp::max(start.get(), size.get()).checked_next_multiple_of(size.get())?,
++        )?;
++        if base.get().checked_add(size.get())? > end.get() {
+             return None;
+         }
+ 
+         let mut allocs = Vec::new();
+         for dev in devs {
+-            allocs.push(dev.screen().alloc_vm(size, size)?);
++            allocs.push(dev.screen().alloc_vm(base, size)?);
+         }
+ 
+         Some(PlatformVM {
+-            vm: Mutex::new(VM::new(size, size)),
++            vm: Mutex::new(VM::new(base, size)),
+             _dev_allocs: allocs,
+         })
+     }
+diff --git a/src/gallium/frontends/rusticl/mesa/pipe/resource.rs b/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
+index 32427a562f1..b145b9aa255 100644
+--- a/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
+@@ -145,6 +145,14 @@ impl PipeResourceOwned {
+         self.as_ref().flags & PIPE_RESOURCE_FLAG_RUSTICL_IS_USER != 0
+     }
+ 
++    /// Marks a resource whose storage the driver mapped at a host pointer of the frontend.
++    pub fn set_user(&mut self) {
++        // SAFETY: it contains a valid pointer and we own a reference.
++        unsafe {
++            self.pipe.as_mut().flags |= PIPE_RESOURCE_FLAG_RUSTICL_IS_USER;
++        }
++    }
++
+     pub fn resource_get_address(&self) -> Option<NonZeroU64> {
+         let screen_ptr = self.as_ref().screen;
+         // SAFETY: it's a valid pointer and everything.
+diff --git a/src/gallium/include/pipe/p_defines.h b/src/gallium/include/pipe/p_defines.h
+index 5c1bb959c37..6a95cd05f83 100644
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -1215,6 +1215,9 @@ struct pipe_caps {
+    /** for CL SVM */
+    uint64_t min_vma;
+    uint64_t max_vma;
++   /** resource_assign_vma() maps the resource's storage at that CPU address
++    * too, so the frontend's host pointer and the resource share memory. */
++   bool vm_cpu_shared;
+ 
+    /** Which POT pattern sizes are accelerated? This is a bitmask of sizes */
+    uint16_t hw_clear_buffer_sizes;
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 31ddc3269be..788b47ae483 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -130,6 +130,14 @@ enum pan_kmod_bo_flags {
+     * the KMD to force non-coherent mappings on IO coherent setup.
+     */
+    PAN_KMOD_BO_FLAG_IO_COHERENT = BITFIELD_BIT(7),
++
++   /* The buffer gets no GPU VA at allocation time: mmap()ing it maps it on
++    * the GPU at the CPU address of the mapping, inside
++    * [pan_kmod_dev_props::same_va_start, same_va_end), for as long as the
++    * CPU mapping exists (OpenCL SVM). Not compatible with
++    * PAN_KMOD_BO_FLAG_EXECUTABLE or PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT.
++    */
++   PAN_KMOD_BO_FLAG_SAME_VA = BITFIELD_BIT(8),
+ };
+ 
+ /* Allowed group priority flags. */
+@@ -273,6 +281,10 @@ struct pan_kmod_dev_props {
+ 
+    /* Bitmask encoding the available GPU page sizes */
+    uint64_t pgsize_bitmap;
++
++   /* Range of the PAN_KMOD_BO_FLAG_SAME_VA mappings, empty if not supported. */
++   uint64_t same_va_start;
++   uint64_t same_va_end;
+ };
+ 
+ /* Memory allocator for kmod internal allocations. */
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 9b7010db481..71fc7254662 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -334,6 +334,16 @@ panfrost_dev_query_props(struct pan_kmod_dev *dev)
+    }
+ 
+    props->pgsize_bitmap = PAN_PGSIZE_4K | PAN_PGSIZE_2M;
++
++   /* Kernels without SAME_VA BOs reject the parameters. */
++   props->same_va_start =
++      panfrost_query_raw(dev, DRM_PANFROST_PARAM_SAME_VA_START, false, 0);
++   props->same_va_end =
++      panfrost_query_raw(dev, DRM_PANFROST_PARAM_SAME_VA_END, false, 0);
++   if (props->same_va_end > props->same_va_start)
++      props->supported_bo_flags |= PAN_KMOD_BO_FLAG_SAME_VA;
++   else
++      props->same_va_start = props->same_va_end = 0;
+ }
+ 
+ static int
+@@ -425,6 +435,13 @@ to_panfrost_bo_flags(struct pan_kmod_dev *dev, uint32_t flags)
+       panfrost_flags |= PANFROST_BO_WB_MMAP;
+    }
+ 
++   if (flags & PAN_KMOD_BO_FLAG_SAME_VA) {
++      assert(!(flags & (PAN_KMOD_BO_FLAG_NO_MMAP |
++                        PAN_KMOD_BO_FLAG_EXECUTABLE |
++                        PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT)));
++      panfrost_flags |= PANFROST_BO_SAME_VA;
++   }
++
+    return panfrost_flags;
+ }
+ 
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+index 4011b5565c2..f58c2a92c38 100644
+--- a/src/panfrost/lib/kmod/panthor_kmod.c
++++ b/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -412,6 +412,11 @@ panthor_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       return NULL;
+    }
+ 
++   if (flags & PAN_KMOD_BO_FLAG_SAME_VA) {
++      mesa_loge("panthor_kmod doesn't support PAN_KMOD_BO_FLAG_SAME_VA");
++      return NULL;
++   }
++
+    struct panthor_kmod_vm *panthor_vm =
+       exclusive_vm ? container_of(exclusive_vm, struct panthor_kmod_vm, base)
+                    : NULL;

@@ -1,0 +1,1047 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 12 Nov 2026 23:42:38 +0000
+Subject: [PATCH] rusticl: device-side enqueue with a host-side launch loop
+
+On-device queues (CL_QUEUE_ON_DEVICE, CL_QUEUE_ON_DEVICE_DEFAULT,
+CL_QUEUE_SIZE, clSetDefaultDeviceCommandQueue) are buffers in the
+layout vtn_handle_device_enqueue writes. A kernel that uses the default
+queue or takes a queue_t argument gets the queue buffers bound; after a
+host launch the frontend reads the records, launches each block kernel
+(found by the hash of its name) with the address of its literal as the
+first argument and the local memory sizes as the others, in order, once
+the events it waits for are complete, until no record is left. The
+host times each child for capture_event_profiling_info.
+
+Reported only where the generic address space is supported (clang
+requires it for __opencl_c_device_enqueue): CL_DEVICE_DEVICE_ENQUEUE_
+CAPABILITIES 0x3, up to 1024 events, one on-device queue of 2 MiB
+(16 MiB max), as the Arm blob.
+
+Generated-by: LLM
+---
+ src/gallium/frontends/rusticl/api/device.rs   |  60 +++-
+ src/gallium/frontends/rusticl/api/kernel.rs   |  12 +-
+ src/gallium/frontends/rusticl/api/queue.rs    |  66 +++-
+ src/gallium/frontends/rusticl/core/context.rs |  37 +++
+ src/gallium/frontends/rusticl/core/device.rs  |  31 ++
+ src/gallium/frontends/rusticl/core/kernel.rs  | 306 ++++++++++++++++++
+ src/gallium/frontends/rusticl/core/queue.rs   |  83 +++++
+ .../frontends/rusticl/mesa/pipe/context.rs    |  20 ++
+ .../frontends/rusticl/mesa/pipe/resource.rs   |   6 +-
+ src/gallium/frontends/rusticl/rusticl_nir.c   |  21 ++
+ src/gallium/frontends/rusticl/rusticl_nir.h   |   2 +
+ 11 files changed, 623 insertions(+), 21 deletions(-)
+
+diff --git a/src/gallium/frontends/rusticl/api/device.rs b/src/gallium/frontends/rusticl/api/device.rs
+index 05dd616e912..cd62d27801b 100644
+--- a/src/gallium/frontends/rusticl/api/device.rs
++++ b/src/gallium/frontends/rusticl/api/device.rs
+@@ -4,7 +4,9 @@
+ use crate::api::icd::*;
+ use crate::api::types::IdpAccelProps;
+ use crate::api::util::*;
++use crate::core::context::*;
+ use crate::core::device::*;
++use crate::core::queue::*;
+ use crate::core::platform::*;
+ use crate::core::version::*;
+ 
+@@ -18,6 +20,7 @@ use std::cmp::min;
+ use std::ffi::c_char;
+ use std::ffi::CStr;
+ use std::ptr;
++use std::sync::Arc;
+ 
+ const SPIRV_SUPPORT_STRING: &CStr =
+     c"SPIR-V_1.0 SPIR-V_1.1 SPIR-V_1.2 SPIR-V_1.3 SPIR-V_1.4 SPIR-V_1.5 SPIR-V_1.6";
+@@ -72,7 +75,13 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+                 v.write::<cl_device_device_enqueue_capabilities>(0)
+             }
+             CL_DEVICE_DEVICE_ENQUEUE_CAPABILITIES => {
+-                v.write::<cl_device_device_enqueue_capabilities>(0)
++                v.write::<cl_device_device_enqueue_capabilities>(
++                    if dev.device_enqueue_supported() {
++                        (CL_DEVICE_QUEUE_SUPPORTED | CL_DEVICE_QUEUE_REPLACEABLE_DEFAULT).into()
++                    } else {
++                        0
++                    },
++                )
+             }
+             CL_DEVICE_DEVICE_MEM_CAPABILITIES_INTEL => {
+                 v.write::<cl_device_unified_shared_memory_capabilities_intel>(0)
+@@ -208,8 +217,12 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             } else {
+                 0
+             }),
+-            CL_DEVICE_MAX_ON_DEVICE_EVENTS => v.write::<cl_uint>(0),
+-            CL_DEVICE_MAX_ON_DEVICE_QUEUES => v.write::<cl_uint>(0),
++            CL_DEVICE_MAX_ON_DEVICE_EVENTS => {
++                v.write::<cl_uint>(if dev.device_enqueue_supported() { 1024 } else { 0 })
++            }
++            CL_DEVICE_MAX_ON_DEVICE_QUEUES => {
++                v.write::<cl_uint>(dev.device_enqueue_supported().into())
++            }
+             CL_DEVICE_MAX_PARAMETER_SIZE => v.write::<usize>(dev.param_max_size()),
+             CL_DEVICE_MAX_PIPE_ARGS => v.write::<cl_uint>(if dev.pipes_supported() { 16 } else { 0 }),
+             CL_DEVICE_MAX_READ_IMAGE_ARGS => v.write::<cl_uint>(dev.caps.max_read_images),
+@@ -298,9 +311,17 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             CL_DEVICE_PROFILING_TIMER_RESOLUTION => {
+                 v.write::<usize>(dev.caps.timer_resolution as usize)
+             }
+-            CL_DEVICE_QUEUE_ON_DEVICE_MAX_SIZE => v.write::<cl_uint>(0),
+-            CL_DEVICE_QUEUE_ON_DEVICE_PREFERRED_SIZE => v.write::<cl_uint>(0),
+-            CL_DEVICE_QUEUE_ON_DEVICE_PROPERTIES => v.write::<cl_command_queue_properties>(0),
++            CL_DEVICE_QUEUE_ON_DEVICE_MAX_SIZE => v.write::<cl_uint>(dev.queue_on_device_max_size()),
++            CL_DEVICE_QUEUE_ON_DEVICE_PREFERRED_SIZE => {
++                v.write::<cl_uint>(dev.queue_on_device_preferred_size())
++            }
++            CL_DEVICE_QUEUE_ON_DEVICE_PROPERTIES => {
++                v.write::<cl_command_queue_properties>(if dev.device_enqueue_supported() {
++                    (CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE | CL_QUEUE_PROFILING_ENABLE).into()
++                } else {
++                    0
++                })
++            }
+             CL_DEVICE_QUEUE_ON_HOST_PROPERTIES => v.write::<cl_command_queue_properties>(
+                 (CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE).into(),
+             ),
+@@ -536,9 +557,28 @@ fn get_host_timer(device_id: cl_device_id, host_timestamp: *mut cl_ulong) -> CLR
+ 
+ #[cl_entrypoint(clSetDefaultDeviceCommandQueue)]
+ fn set_default_device_command_queue(
+-    _context: cl_context,
+-    _device: cl_device_id,
+-    _command_queue: cl_command_queue,
++    context: cl_context,
++    device: cl_device_id,
++    command_queue: cl_command_queue,
+ ) -> CLResult<()> {
+-    Err(CL_INVALID_OPERATION)
++    let c = Context::ref_from_raw(context)?;
++    let d = Device::ref_from_raw(device)?
++        .to_static()
++        .ok_or(CL_INVALID_DEVICE)?;
++    let q = Queue::arc_from_raw(command_queue)?;
++
++    // CL_INVALID_OPERATION if device does not support a replaceable default on-device queue.
++    if !d.device_enqueue_supported() {
++        return Err(CL_INVALID_OPERATION);
++    }
++    // CL_INVALID_DEVICE if device is not a valid device or is not associated with context.
++    if !c.devs.contains(&d) {
++        return Err(CL_INVALID_DEVICE);
++    }
++    // CL_INVALID_COMMAND_QUEUE if command_queue is not a valid command-queue for device.
++    if q.device != d || q.dev_queue.is_none() || !ptr::eq(Arc::as_ptr(&q.context), c) {
++        return Err(CL_INVALID_COMMAND_QUEUE);
++    }
++    c.set_default_device_queue(d, &q);
++    Ok(())
+ }
+diff --git a/src/gallium/frontends/rusticl/api/kernel.rs b/src/gallium/frontends/rusticl/api/kernel.rs
+index f8f9d5940eb..4917ff07f7b 100644
+--- a/src/gallium/frontends/rusticl/api/kernel.rs
++++ b/src/gallium/frontends/rusticl/api/kernel.rs
+@@ -438,7 +438,16 @@ fn set_kernel_arg(
+         };
+ 
+         // let's create the arg now
+-        let arg = match arg.kind {
++        let arg = if arg.is_queue() {
++            // CL_INVALID_DEVICE_QUEUE for an argument declared to be of type queue_t when the
++            // specified arg_value is not a valid device queue object.
++            let q: *const cl_command_queue = arg_value.cast();
++            // SAFETY: arg_value points to a cl_command_queue (size checked above).
++            let q = Queue::arc_from_raw(unsafe { *q }).or(Err(CL_INVALID_DEVICE_QUEUE))?;
++            let dq = q.dev_queue.as_ref().ok_or(CL_INVALID_DEVICE_QUEUE)?;
++            KernelArgValue::DevQueue(Arc::clone(&dq.res), dq.size)
++        } else {
++            match arg.kind {
+             KernelArgType::Constant(_) if !arg.dead => KernelArgValue::Constant(
+                 // SAFETY: for constant args arg_value points to raw data.
+                 unsafe { slice::from_raw_parts(arg_value.cast(), arg_size) }.to_vec(),
+@@ -504,6 +513,7 @@ fn set_kernel_arg(
+                 );
+                 KernelArgValue::None
+             }
++            }
+         };
+         k.set_kernel_arg(arg_index, arg)
+     } else {
+diff --git a/src/gallium/frontends/rusticl/api/queue.rs b/src/gallium/frontends/rusticl/api/queue.rs
+index c770b2f7bdb..d80837f4e0b 100644
+--- a/src/gallium/frontends/rusticl/api/queue.rs
++++ b/src/gallium/frontends/rusticl/api/queue.rs
+@@ -28,15 +28,23 @@ unsafe impl CLInfo<cl_command_queue_info> for cl_command_queue {
+                 v.write::<cl_context>(cl_context::from_ptr(ptr))
+             }
+             CL_QUEUE_DEVICE => v.write::<cl_device_id>(cl_device_id::from_ptr(queue.device)),
+-            CL_QUEUE_DEVICE_DEFAULT => v.write::<cl_command_queue>(ptr::null_mut()),
++            CL_QUEUE_DEVICE_DEFAULT => {
++                // Note we use as_ptr here which doesn't increase the reference count.
++                let def = queue.context.default_device_queue(queue.device);
++                v.write::<cl_command_queue>(
++                    def.map_or(ptr::null_mut(), |q| cl_command_queue::from_ptr(Arc::as_ptr(&q))),
++                )
++            }
+             CL_QUEUE_PROPERTIES => v.write::<cl_command_queue_properties>(queue.props),
+             CL_QUEUE_PROPERTIES_ARRAY => {
+                 v.write::<&Properties<cl_queue_properties>>(&queue.props_v2)
+             }
+             CL_QUEUE_REFERENCE_COUNT => v.write::<cl_uint>(Queue::refcnt(*self)?),
+-            // clGetCommandQueueInfo, passing CL_QUEUE_SIZE Returns CL_INVALID_COMMAND_QUEUE since
+-            // command_queue cannot be a valid device command-queue.
+-            CL_QUEUE_SIZE => Err(CL_INVALID_COMMAND_QUEUE),
++            // CL_INVALID_COMMAND_QUEUE for a host command-queue
++            CL_QUEUE_SIZE => match &queue.dev_queue {
++                Some(dq) => v.write::<cl_uint>(dq.size),
++                None => Err(CL_INVALID_COMMAND_QUEUE),
++            },
+             // CL_INVALID_VALUE if param_name is not one of the supported values
+             _ => Err(CL_INVALID_VALUE),
+         }
+@@ -78,7 +86,13 @@ fn supported_command_queue_properties(
+         valid_flags |= CL_QUEUE_PROFILING_ENABLE;
+     }
+ 
+-    // add on device queue properties here once supported and called from `clCreateCommandQueueWithProperties`
++    if dev.device_enqueue_supported() {
++        valid_flags |= CL_QUEUE_ON_DEVICE | CL_QUEUE_ON_DEVICE_DEFAULT;
++        // the host times the kernels of on-device queues (capture_event_profiling_info)
++        if properties & cl_bitfield::from(CL_QUEUE_ON_DEVICE) != 0 {
++            valid_flags |= CL_QUEUE_PROFILING_ENABLE;
++        }
++    }
+ 
+     if properties & !cl_bitfield::from(valid_flags) != 0 {
+         return false;
+@@ -92,6 +106,7 @@ pub fn create_command_queue_impl(
+     device: cl_device_id,
+     properties: cl_command_queue_properties,
+     properties_v2: Properties<cl_queue_properties>,
++    queue_size: Option<u32>,
+ ) -> CLResult<cl_command_queue> {
+     let c = Context::arc_from_raw(context)?;
+     let d = Device::ref_from_raw(device)?
+@@ -113,7 +128,36 @@ pub fn create_command_queue_impl(
+         return Err(CL_INVALID_QUEUE_PROPERTIES);
+     }
+ 
+-    Ok(Queue::new(c, d, properties, properties_v2)?.into_cl())
++    let on_device = bit_check(properties, CL_QUEUE_ON_DEVICE);
++    // CL_INVALID_VALUE: an on-device queue is out of order; the default one is on the device; a
++    // size only for an on-device queue, at most CL_DEVICE_QUEUE_ON_DEVICE_MAX_SIZE
++    if (on_device && !bit_check(properties, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE))
++        || (!on_device && bit_check(properties, CL_QUEUE_ON_DEVICE_DEFAULT))
++        || (!on_device && queue_size.is_some())
++        || queue_size.is_some_and(|s| s > d.queue_on_device_max_size())
++    {
++        return Err(CL_INVALID_VALUE);
++    }
++
++    if !on_device {
++        return Ok(Queue::new(c, d, properties, properties_v2, None)?.into_cl());
++    }
++
++    // one on-device queue per device: the default one (CL_DEVICE_MAX_ON_DEVICE_QUEUES 1)
++    if let Some(q) = c.default_device_queue(d) {
++        if bit_check(properties, CL_QUEUE_ON_DEVICE_DEFAULT) {
++            return Ok(q.into_cl());
++        }
++        return Err(CL_OUT_OF_RESOURCES);
++    }
++
++    let size = queue_size.unwrap_or(d.queue_on_device_preferred_size());
++    let dq = DeviceQueue::new(d, size)?;
++    let q = Queue::new(Arc::clone(&c), d, properties, properties_v2, Some(dq))?;
++    if bit_check(properties, CL_QUEUE_ON_DEVICE_DEFAULT) {
++        c.set_default_device_queue(d, &q);
++    }
++    Ok(q.into_cl())
+ }
+ 
+ #[cl_entrypoint(clCreateCommandQueue)]
+@@ -122,7 +166,7 @@ fn create_command_queue(
+     device: cl_device_id,
+     properties: cl_command_queue_properties,
+ ) -> CLResult<cl_command_queue> {
+-    create_command_queue_impl(context, device, properties, Properties::default())
++    create_command_queue_impl(context, device, properties, Properties::default(), None)
+ }
+ 
+ #[cl_entrypoint(clCreateCommandQueueWithProperties)]
+@@ -132,6 +176,7 @@ fn create_command_queue_with_properties(
+     properties: *const cl_queue_properties,
+ ) -> CLResult<cl_command_queue> {
+     let mut queue_properties = cl_command_queue_properties::default();
++    let mut queue_size = None;
+     let d = Device::ref_from_raw(device)?;
+ 
+     // SAFETY: properties is a 0 terminated array by spec.
+@@ -151,12 +196,15 @@ fn create_command_queue_with_properties(
+             }
+             // CL_INVALID_QUEUE_PROPERTIES if values specified in properties are valid but are not
+             // supported by the device.
+-            CL_QUEUE_SIZE => return Err(CL_INVALID_QUEUE_PROPERTIES),
++            CL_QUEUE_SIZE if !d.device_enqueue_supported() => {
++                return Err(CL_INVALID_QUEUE_PROPERTIES)
++            }
++            CL_QUEUE_SIZE => queue_size = Some(u32::try_from(val).or(Err(CL_INVALID_VALUE))?),
+             _ => return Err(CL_INVALID_VALUE),
+         }
+     }
+ 
+-    create_command_queue_impl(context, device, queue_properties, properties)
++    create_command_queue_impl(context, device, queue_properties, properties, queue_size)
+ }
+ 
+ #[cl_entrypoint(clEnqueueMarker)]
+diff --git a/src/gallium/frontends/rusticl/core/context.rs b/src/gallium/frontends/rusticl/core/context.rs
+index f948d93e116..5e96848b70f 100644
+--- a/src/gallium/frontends/rusticl/core/context.rs
++++ b/src/gallium/frontends/rusticl/core/context.rs
+@@ -117,6 +117,9 @@ pub struct Context {
+     >,
+     svm: Mutex<SVMContext>,
+     pub gl_ctx_manager: Option<GLCtxManager>,
++    /// per device: the default on-device queue, and the stand-in buffer kernels get without one
++    default_dev_queues: Mutex<HashMap<&'static Device, Weak<Queue>>>,
++    null_dev_queues: Mutex<HashMap<&'static Device, Arc<PipeResourceOwned>>>,
+ }
+ 
+ impl_cl_type_trait!(cl_context, Context, CL_INVALID_CONTEXT);
+@@ -137,9 +140,43 @@ impl Context {
+                 svm_ptrs: TrackedPointers::new(),
+             }),
+             gl_ctx_manager: gl_ctx_manager,
++            default_dev_queues: Mutex::new(HashMap::new()),
++            null_dev_queues: Mutex::new(HashMap::new()),
+         })
+     }
+ 
++    pub fn default_device_queue(&self, dev: &'static Device) -> Option<Arc<Queue>> {
++        self.default_dev_queues.lock().unwrap().get(dev)?.upgrade()
++    }
++
++    pub fn set_default_device_queue(&self, dev: &'static Device, q: &Arc<Queue>) {
++        self.default_dev_queues
++            .lock()
++            .unwrap()
++            .insert(dev, Arc::downgrade(q));
++    }
++
++    /// The buffer kernels get as their default on-device queue: the default queue's, or an
++    /// invalid stand-in (no records fit, get_default_queue() returns CLK_NULL_QUEUE). Returns the
++    /// buffer and its record capacity, 0 for the stand-in.
++    pub fn device_queue_buffer(
++        &self,
++        dev: &'static Device,
++    ) -> CLResult<(Arc<PipeResourceOwned>, u32)> {
++        if let Some(q) = self.default_device_queue(dev) {
++            if let Some(dq) = &q.dev_queue {
++                return Ok((Arc::clone(&dq.res), dq.size));
++            }
++        }
++        let mut nulls = self.null_dev_queues.lock().unwrap();
++        if let Some(res) = nulls.get(dev) {
++            return Ok((Arc::clone(res), 0));
++        }
++        let res = Arc::new(DeviceQueue::create_buffer(dev, 0)?);
++        nulls.insert(dev, Arc::clone(&res));
++        Ok((res, 0))
++    }
++
+     pub fn create_buffer(
+         &self,
+         size: usize,
+diff --git a/src/gallium/frontends/rusticl/core/device.rs b/src/gallium/frontends/rusticl/core/device.rs
+index 2b88de1507f..1045b93be91 100644
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -706,6 +706,11 @@ impl DeviceBase {
+             add_feat(1, 0, 0, "__opencl_c_pipes");
+         }
+ 
++        if self.device_enqueue_supported() {
++            add_cap(SpvCapability::SpvCapabilityDeviceEnqueue);
++            add_feat(1, 0, 0, "__opencl_c_device_enqueue");
++        }
++
+         if self.wg_collectives_supported() {
+             add_cap(SpvCapability::SpvCapabilityGroups);
+             add_feat(1, 0, 0, "__opencl_c_work_group_collective_functions");
+@@ -918,6 +923,30 @@ impl DeviceBase {
+         self.generic_address_space_supported()
+     }
+ 
++    /// OpenCL 2.0 device-side enqueue: kernels append records to the buffer of an on-device queue
++    /// (vtn_handle_device_enqueue), the host launches them after the kernel (as the Arm blob does).
++    /// clang only accepts __opencl_c_device_enqueue with the generic address space.
++    pub fn device_enqueue_supported(&self) -> bool {
++        self.generic_address_space_supported()
++    }
++
++    /// as the Arm blob: 2 MiB by default, up to 16 MiB
++    pub fn queue_on_device_preferred_size(&self) -> u32 {
++        if self.device_enqueue_supported() {
++            2 << 20
++        } else {
++            0
++        }
++    }
++
++    pub fn queue_on_device_max_size(&self) -> u32 {
++        if self.device_enqueue_supported() {
++            16 << 20
++        } else {
++            0
++        }
++    }
++
+     pub fn wg_collectives_supported(&self) -> bool {
+         true
+     }
+@@ -1439,6 +1468,7 @@ impl DeviceBase {
+             extended_bit_ops: true,
+             program_scope_global_variables: true,
+             pipes: self.pipes_supported(),
++            device_enqueue: self.device_enqueue_supported(),
+             fp16: self.fp16_supported(),
+             fp64: self.fp64_supported(),
+             generic_address_space: self.generic_address_space_supported(),
+@@ -1753,3 +1783,4 @@ pub fn get_dev_for_uuid(uuid: [c_char; UUID_SIZE]) -> Option<&'static Device> {
+         uuid == d.screen().device_uuid().unwrap()
+     })
+ }
++
+diff --git a/src/gallium/frontends/rusticl/core/kernel.rs b/src/gallium/frontends/rusticl/core/kernel.rs
+index 446f2bf6cf9..2e82789dd74 100644
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -6,7 +6,9 @@ use crate::core::device::*;
+ use crate::core::event::*;
+ use crate::core::memory::*;
+ use crate::core::platform::*;
++use crate::core::context::Context;
+ use crate::core::program::*;
++use crate::core::queue::*;
+ use crate::impl_cl_type_trait;
+ 
+ use mesa_rust::compiler::clc::*;
+@@ -23,6 +25,7 @@ use rusticl_opencl_gen::*;
+ use spirv::SpirvKernelInfo;
+ 
+ use std::borrow::Borrow;
++use std::cell::Cell;
+ use std::cmp;
+ use std::cmp::Ordering;
+ use std::collections::HashMap;
+@@ -65,6 +68,8 @@ pub enum KernelArgValue {
+     Image(Weak<Image>),
+     LocalMem(usize),
+     Sampler(Arc<Sampler>),
++    /// a queue_t argument: the buffer of an on-device queue and its record capacity
++    DevQueue(Arc<PipeResourceOwned>, u32),
+ }
+ 
+ #[repr(u8)]
+@@ -148,6 +153,8 @@ enum CompiledKernelArgType {
+     EnqueuedLocalSize,
+     /// The buffer of the program-scope global variables, with their initial values
+     ProgramGlobals(Arc<ProgramGlobalsInit>),
++    /// The buffer of the default on-device queue (device-side enqueue)
++    DefaultQueue,
+ }
+ 
+ /// An address in the initial values of the program-scope variables: the size-byte slot at offset
+@@ -175,6 +182,11 @@ pub struct KernelArg {
+ }
+ 
+ impl KernelArg {
++    /// queue_t arguments take an on-device queue (device-side enqueue)
++    pub fn is_queue(&self) -> bool {
++        self.spirv.type_name.as_bytes() == b"queue_t"
++    }
++
+     fn from_spirv_nir(spirv: &[spirv::SPIRVKernelArg], nir: &mut NirShader) -> Vec<Self> {
+         let nir_arg_map: HashMap<_, _> = nir
+             .variables_with_mode(
+@@ -321,6 +333,7 @@ impl CompiledKernelArg {
+                     CompiledKernelArgType::GlobalWorkSize => blob_write_uint8(blob, 9),
+                     CompiledKernelArgType::SharedSize => blob_write_uint8(blob, 11),
+                     CompiledKernelArgType::EnqueuedLocalSize => blob_write_uint8(blob, 12),
++                    CompiledKernelArgType::DefaultQueue => blob_write_uint8(blob, 14),
+                     CompiledKernelArgType::ProgramGlobals(init) => {
+                         blob_write_uint8(blob, 13);
+                         blob_write_uint32(blob, init.data.len() as u32);
+@@ -369,6 +382,7 @@ impl CompiledKernelArg {
+                     9 => CompiledKernelArgType::GlobalWorkSize,
+                     11 => CompiledKernelArgType::SharedSize,
+                     12 => CompiledKernelArgType::EnqueuedLocalSize,
++                    14 => CompiledKernelArgType::DefaultQueue,
+                     13 => {
+                         let len = blob_read_uint32(blob) as usize;
+                         let ptr = blob_read_bytes(blob, len);
+@@ -1084,6 +1098,16 @@ fn compile_nir_variant(
+             c"program_globals_addr",
+         );
+     }
++    // device-side enqueue: the buffer of the default on-device queue
++    if unsafe { rusticl_uses_default_queue(nir.get_nir()) } {
++        add_var(
++            nir,
++            &mut lower_state.default_queue_loc,
++            CompiledKernelArgType::DefaultQueue,
++            address_bits_ptr_type,
++            c"default_queue_addr",
++        );
++    }
+     if nir.has_printf() {
+         add_var(
+             nir,
+@@ -1969,6 +1993,18 @@ impl Kernel {
+                 .transpose()?;
+             // index of the buffer of the program-scope variables in the global bindings
+             let mut program_globals_binding = None;
++            // device-side enqueue: the on-device queues the kernel can enqueue to, with their
++            // record capacity and index in the global bindings
++            let default_queue = if nir_kernel_build
++                .compiled_args
++                .iter()
++                .any(|a| a.kind == CompiledKernelArgType::DefaultQueue)
++            {
++                Some(cl_ctx.device_queue_buffer(ctx.dev)?)
++            } else {
++                None
++            };
++            let mut dev_queues: Vec<(&PipeResourceOwned, u32, usize)> = Vec::new();
+             let mut exec_builder =
+                 KernelExecBuilder::new(ctx.dev, nir_kernel_build.input_size, buffer_arcs.len() + 2);
+             // Set it once so we get the alignment padding right
+@@ -2115,6 +2151,10 @@ impl Kernel {
+                             KernelArgValue::Sampler(sampler) => {
+                                 samplers.push(sampler.pipe());
+                             }
++                            KernelArgValue::DevQueue(res, size) => {
++                                dev_queues.push((res, *size, exec_builder.resources.len()));
++                                exec_builder.add_global(res, 0);
++                            }
+                             KernelArgValue::None => {
+                                 if !arg.dead
+                                     && matches!(
+@@ -2127,6 +2167,11 @@ impl Kernel {
+                             }
+                         }
+                     }
++                    CompiledKernelArgType::DefaultQueue => {
++                        let (res, size) = default_queue.as_ref().unwrap();
++                        dev_queues.push((res, *size, exec_builder.resources.len()));
++                        exec_builder.add_global(res, 0);
++                    }
+                     CompiledKernelArgType::ProgramGlobals(_) => {
+                         program_globals_binding = Some(exec_builder.resources.len());
+                         exec_builder.add_global(&program_globals.as_ref().unwrap().0, 0);
+@@ -2231,7 +2276,52 @@ impl Kernel {
+             ctx.bind_sampler_states(samplers);
+             ctx.bind_sampler_views(sviews);
+             ctx.bind_shader_images(iviews);
++            let read_addr = |g: *mut u32| -> u64 {
++                if ctx.dev.address_bits() == 64 {
++                    unsafe { g.cast::<u64>().read_unaligned() }
++                } else {
++                    unsafe { g.read_unaligned() }.into()
++                }
++            };
++            let binding_offsets: Vec<u64> = if dev_queues.is_empty() {
++                Vec::new()
++            } else {
++                globals.iter().map(|&g| read_addr(g)).collect()
++            };
+             ctx.set_global_binding(resources, &mut globals);
++            // the buffers the kernel has, as (resource, address, size): where the host writes
++            // what kernels it launches for the device ask for (capture_event_profiling_info)
++            let mem_ranges: Vec<(&PipeResource, u64, u64)> = binding_offsets
++                .iter()
++                .enumerate()
++                .map(|(i, &off)| {
++                    (&*resources[i], read_addr(globals[i]) - off, resources[i].width().into())
++                })
++                .collect();
++
++            // A kernel launched by the host starts with empty on-device queues; kernels the host
++            // launches for device-side enqueues keep appending to them.
++            let nested = DEVQ_NESTED.get();
++            if !nested {
++                let mut reset = HashSet::new();
++                for &(res, size, _) in &dev_queues {
++                    if reset.insert(ptr::from_ref(res)) {
++                        let header = DeviceQueue::initial_header(size, size != 0);
++                        ctx.buffer_subdata(res, 0, header.as_ptr().cast(), header.len() as u32);
++                    }
++                }
++            }
++            let dev_queue_addrs: Vec<(&PipeResourceOwned, u64)> = dev_queues
++                .iter()
++                .map(|&(res, _, idx)| {
++                    let addr = if ctx.dev.address_bits() == 64 {
++                        unsafe { globals[idx].cast::<u64>().read_unaligned() }
++                    } else {
++                        unsafe { globals[idx].read_unaligned() }.into()
++                    };
++                    (res, addr)
++                })
++                .collect();
+ 
+             // The binding gave the address of the buffer of the program-scope variables: fill in
+             // the addresses in their initial values before the first kernel runs.
+@@ -2324,6 +2414,10 @@ impl Kernel {
+                 }
+             }
+ 
++            if !nested && !dev_queue_addrs.is_empty() {
++                run_device_enqueues(&prog, cl_ctx, ctx, &dev_queue_addrs, &mem_ranges)?;
++            }
++
+             Ok(())
+         }))
+     }
+@@ -2609,3 +2703,215 @@ fn test_suggest_local_size() {
+     println!("avg subgroup fill rate: {}", subgroup_stat / test_runs);
+     println!("full subgroup rate: {}", full_subgroups as f64 / test_runs);
+ }
++
++thread_local! {
++    /// set while the host runs the kernels enqueued on the device by a kernel
++    static DEVQ_NESTED: Cell<bool> = const { Cell::new(false) };
++}
++
++/// A record a kernel appended to an on-device queue (vtn_handle_device_enqueue)
++struct DevQueueRecord {
++    /// queue index and byte offset of the record in the queue buffer
++    queue: usize,
++    offset: usize,
++    kind: u32,
++    invoke: u32,
++    work_dim: u32,
++    event: u32,
++    waits: Vec<u32>,
++    locals: Vec<u32>,
++    global_offset: [u64; 3],
++    global: [u64; 3],
++    local: [u64; 3],
++    aux: u64,
++    literal: usize,
++}
++
++fn devq_read(
++    ctx: &QueueContextWithState,
++    res: &PipeResourceOwned,
++    offset: usize,
++    size: usize,
++) -> CLResult<Vec<u8>> {
++    let tx = ctx
++        .buffer_map(res, offset as i32, size as i32, RWFlags::RD)
++        .ok_or(CL_OUT_OF_RESOURCES)?;
++    Ok(unsafe { slice::from_raw_parts(tx.ptr().cast::<u8>(), size) }.to_vec())
++}
++
++fn devq_u32(data: &[u8], at: usize) -> u32 {
++    u32::from_ne_bytes(data[at..at + 4].try_into().unwrap())
++}
++
++fn devq_u64(data: &[u8], at: usize) -> u64 {
++    u64::from_ne_bytes(data[at..at + 8].try_into().unwrap())
++}
++
++/// Runs the kernels a kernel enqueued on the device, and the ones these enqueue, once it is done:
++/// as the Arm blob does, the host launches them in the order they were enqueued, a record as soon
++/// as the events it waits for are complete. Every enqueue flag is satisfied by running a child
++/// after its parent completed. queues: the on-device queues the kernel had, with their address.
++fn run_device_enqueues(
++    prog: &Arc<Program>,
++    cl_ctx: &Context,
++    ctx: &mut QueueContextWithState,
++    queues: &[(&PipeResourceOwned, u64)],
++    mem: &[(&PipeResource, u64, u64)],
++) -> CLResult<()> {
++    let ptr_size = (ctx.dev.address_bits() / 8) as usize;
++    let mut cursors = vec![0usize; queues.len()];
++    let mut pending: Vec<DevQueueRecord> = Vec::new();
++    // per event (queue, id) done: its execution and completion times in ns
++    let mut done: HashMap<(usize, u32), [u64; 2]> = HashMap::new();
++    let mut kernels: HashMap<u32, Arc<Kernel>> = HashMap::new();
++    let names: HashMap<u32, CString> = prog
++        .build_info()
++        .kernels()
++        .iter()
++        .map(|n| (DeviceQueue::invoke_hash(n.as_bytes()), n.clone()))
++        .collect();
++
++    loop {
++        // user event status, per queue
++        let mut status = Vec::with_capacity(queues.len());
++        for (qi, &(res, _)) in queues.iter().enumerate() {
++            let header = devq_read(ctx, res, 0, DEVQ_SPARE)?;
++            status.push(header[DEVQ_EVENTS..].to_vec());
++            let end = cmp::min(devq_u32(&header, DEVQ_USED), devq_u32(&header, DEVQ_CAPACITY))
++                as usize;
++            if end <= cursors[qi] {
++                continue;
++            }
++            let data = devq_read(ctx, res, DEVQ_RECORDS + cursors[qi], end - cursors[qi])?;
++            let mut at = 0;
++            while at + DEVQ_REC_WAIT <= data.len() {
++                let size = devq_u32(&data, at + DEVQ_REC_SIZE) as usize;
++                if size < DEVQ_REC_WAIT || at + size > data.len() {
++                    break;
++                }
++                let r = &data[at..at + size];
++                let num_events = devq_u32(r, DEVQ_REC_NUM_EVENTS) as usize;
++                let num_locals = devq_u32(r, DEVQ_REC_NUM_LOCALS) as usize;
++                let lists = DEVQ_REC_WAIT + 4 * (num_events + num_locals);
++                if lists > size {
++                    break;
++                }
++                let list = |first: usize, n: usize| {
++                    (0..n)
++                        .map(|i| devq_u32(r, DEVQ_REC_WAIT + 4 * (first + i)))
++                        .collect::<Vec<_>>()
++                };
++                pending.push(DevQueueRecord {
++                    queue: qi,
++                    offset: DEVQ_RECORDS + cursors[qi] + at,
++                    kind: devq_u32(r, DEVQ_REC_KIND),
++                    invoke: devq_u32(r, DEVQ_REC_INVOKE),
++                    work_dim: devq_u32(r, DEVQ_REC_DIM),
++                    event: devq_u32(r, DEVQ_REC_EVENT),
++                    waits: list(0, num_events),
++                    locals: list(num_events, num_locals),
++                    global_offset: [0, 1, 2].map(|i| devq_u64(r, DEVQ_REC_OFFSET + 8 * i)),
++                    global: [0, 1, 2].map(|i| devq_u64(r, DEVQ_REC_GLOBAL + 8 * i)),
++                    local: [0, 1, 2].map(|i| devq_u64(r, DEVQ_REC_LOCAL + 8 * i)),
++                    aux: devq_u64(r, DEVQ_REC_AUX),
++                    literal: lists.next_multiple_of(16),
++                });
++                at += size;
++            }
++            cursors[qi] = end;
++        }
++
++        let mut progress = false;
++        let mut i = 0;
++        while i < pending.len() {
++            let r = &pending[i];
++            let ready = r.waits.iter().all(|&e| {
++                let slot = (e as usize % DEVQ_MAX_EVENTS) * 4;
++                done.contains_key(&(r.queue, e)) || devq_u32(&status[r.queue], slot) != u32::MAX
++            }) && (r.kind != DEVQ_KIND_PROFILING || done.contains_key(&(r.queue, r.event)));
++            if !ready {
++                i += 1;
++                continue;
++            }
++            let r = pending.remove(i);
++            progress = true;
++
++            let mut times = [1u64, 1u64];
++            if r.kind == DEVQ_KIND_PROFILING {
++                // CLK_PROFILING_COMMAND_EXEC_TIME: two u64 at the address the kernel gave
++                let t = done[&(r.queue, r.event)];
++                if let Some(&(res, base, _)) =
++                    mem.iter().find(|&&(_, base, size)| r.aux >= base && r.aux + 16 <= base + size)
++                {
++                    ctx.buffer_subdata_ref(res, (r.aux - base) as u32, t.as_ptr().cast(), 16);
++                }
++                continue;
++            }
++            if r.kind == DEVQ_KIND_KERNEL {
++                let dim = r.work_dim.clamp(1, 3) as usize;
++                let Some(name) = names.get(&r.invoke) else {
++                    continue;
++                };
++                let kernel = match kernels.get(&r.invoke) {
++                    Some(k) => Arc::clone(k),
++                    None => {
++                        let k = Kernel::new(name.clone(), Arc::clone(prog), &prog.build_info());
++                        kernels.insert(r.invoke, Arc::clone(&k));
++                        k
++                    }
++                };
++
++                // the block literal in the record, and the sizes of local memory arguments
++                let literal = queues[r.queue].1 + (r.offset + r.literal) as u64;
++                let mut args: Vec<Option<KernelArgValue>> =
++                    (0..kernel.kernel_info.args.len()).map(|_| None).collect();
++                if let Some(a) = args.first_mut() {
++                    *a = Some(KernelArgValue::Constant(
++                        literal.to_ne_bytes()[..ptr_size].to_vec(),
++                    ));
++                }
++                for (a, &size) in args.iter_mut().skip(1).zip(&r.locals) {
++                    *a = Some(KernelArgValue::LocalMem(size as usize));
++                }
++
++                let global = r.global.map(|v| v as usize);
++                let offsets = r.global_offset.map(|v| v as usize);
++                let local = r.local.map(|v| v as usize);
++                if global[..dim].contains(&0) {
++                    continue;
++                }
++                let local: &[usize] = if local[..dim].contains(&0) {
++                    &[0; 3]
++                } else {
++                    &local[..dim]
++                };
++                let launch = kernel.launch_with_args(
++                    ctx.dev,
++                    dim as u32,
++                    local,
++                    &global[..dim],
++                    &offsets[..dim],
++                    args,
++                )?;
++                let start = std::time::Instant::now();
++                DEVQ_NESTED.set(true);
++                let res = launch(cl_ctx, ctx);
++                DEVQ_NESTED.set(false);
++                res?;
++                ctx.flush().wait();
++                let ns = (start.elapsed().as_nanos() as u64).max(1);
++                times = [ns, ns];
++            }
++            if r.event != 0 {
++                done.insert((r.queue, r.event), times);
++                let slot = DEVQ_TIMES + 16 * (r.event as usize % DEVQ_MAX_EVENTS);
++                ctx.buffer_subdata(queues[r.queue].0, slot as u32, times.as_ptr().cast(), 16);
++            }
++        }
++
++        if !progress {
++            // anything left waits for events that never complete
++            return Ok(());
++        }
++    }
++}
+diff --git a/src/gallium/frontends/rusticl/core/queue.rs b/src/gallium/frontends/rusticl/core/queue.rs
+index 1a77b6bca31..19f17d2d4e2 100644
+--- a/src/gallium/frontends/rusticl/core/queue.rs
++++ b/src/gallium/frontends/rusticl/core/queue.rs
+@@ -15,6 +15,8 @@ use mesa_rust::pipe::context::PipeContext;
+ use mesa_rust::pipe::context::PipeContextPrio;
+ use mesa_rust::pipe::fence::PipeFence;
+ use mesa_rust::pipe::resource::PipeImageView;
++use mesa_rust::pipe::resource::PipeResourceOwned;
++use mesa_rust::pipe::screen::ResourceType;
+ use mesa_rust::pipe::resource::PipeSamplerView;
+ use mesa_rust_gen::*;
+ use mesa_rust_util::properties::*;
+@@ -35,6 +37,83 @@ use std::sync::Weak;
+ use std::thread;
+ use std::thread::JoinHandle;
+ 
++/// OpenCL 2.0 on-device queue: kernels append records to its buffer (layout in
++/// spirv/vtn_opencl.c, vtn_handle_device_enqueue), the host launches them after the kernel.
++pub struct DeviceQueue {
++    pub res: Arc<PipeResourceOwned>,
++    /// bytes for records
++    pub size: u32,
++}
++
++pub const DEVQ_USED: usize = 0;
++pub const DEVQ_CAPACITY: usize = 4;
++pub const DEVQ_NEXT_EVENT: usize = 8;
++pub const DEVQ_VALID: usize = 12;
++pub const DEVQ_EVENTS: usize = 256;
++pub const DEVQ_MAX_EVENTS: usize = 1024;
++pub const DEVQ_SPARE: usize = DEVQ_EVENTS + 4 * DEVQ_MAX_EVENTS;
++pub const DEVQ_SPARE_SIZE: usize = 4096;
++/// per event the u64 execution and completion times in ns once its kernel is done
++pub const DEVQ_TIMES: usize = DEVQ_SPARE + DEVQ_SPARE_SIZE;
++pub const DEVQ_RECORDS: usize = DEVQ_TIMES + 16 * DEVQ_MAX_EVENTS;
++
++pub const DEVQ_REC_SIZE: usize = 0;
++pub const DEVQ_REC_KIND: usize = 4;
++pub const DEVQ_REC_INVOKE: usize = 8;
++pub const DEVQ_REC_DIM: usize = 16;
++pub const DEVQ_REC_EVENT: usize = 20;
++pub const DEVQ_REC_NUM_EVENTS: usize = 24;
++pub const DEVQ_REC_NUM_LOCALS: usize = 28;
++pub const DEVQ_REC_OFFSET: usize = 32;
++pub const DEVQ_REC_GLOBAL: usize = 56;
++pub const DEVQ_REC_LOCAL: usize = 80;
++pub const DEVQ_REC_PARAM_SIZE: usize = 104;
++pub const DEVQ_REC_AUX: usize = 112;
++pub const DEVQ_REC_WAIT: usize = 128;
++
++pub const DEVQ_KIND_KERNEL: u32 = 1;
++pub const DEVQ_KIND_MARKER: u32 = 2;
++pub const DEVQ_KIND_PROFILING: u32 = 3;
++
++impl DeviceQueue {
++    pub fn new(dev: &Device, size: u32) -> CLResult<Self> {
++        let res = Self::create_buffer(dev, size)?;
++        Ok(Self {
++            res: Arc::new(res),
++            size: size,
++        })
++    }
++
++    pub fn create_buffer(dev: &Device, size: u32) -> CLResult<PipeResourceOwned> {
++        dev.screen()
++            .resource_create_buffer(
++                DEVQ_RECORDS as u32 + size,
++                ResourceType::Normal,
++                PIPE_BIND_GLOBAL,
++                0,
++            )
++            .ok_or(CL_OUT_OF_RESOURCES)
++    }
++
++    /// The header and event table of a queue with no records: written before a kernel that can
++    /// enqueue runs. An invalid queue (the stand-in when there is no default queue) takes no
++    /// records.
++    pub fn initial_header(size: u32, valid: bool) -> Vec<u8> {
++        let mut data = vec![0u8; DEVQ_RECORDS];
++        data[DEVQ_CAPACITY..DEVQ_CAPACITY + 4].copy_from_slice(&size.to_ne_bytes());
++        data[DEVQ_NEXT_EVENT..DEVQ_NEXT_EVENT + 4].copy_from_slice(&1u32.to_ne_bytes());
++        data[DEVQ_VALID..DEVQ_VALID + 4].copy_from_slice(&u32::from(valid).to_ne_bytes());
++        data[DEVQ_EVENTS..DEVQ_SPARE].fill(0xff);
++        data
++    }
++
++    /// FNV-1a of a block kernel's name, as vtn_devq_invoke_hash
++    pub fn invoke_hash(name: &[u8]) -> u32 {
++        name.iter()
++            .fold(2166136261u32, |h, &c| (h ^ c as u32).wrapping_mul(16777619))
++    }
++}
++
+ struct CSOWrapper<'a> {
+     ctx: &'a PipeContext,
+     cso: NonNull<c_void>,
+@@ -265,6 +344,8 @@ pub struct Queue {
+     pub device: &'static Device,
+     pub props: cl_command_queue_properties,
+     pub props_v2: Properties<cl_queue_properties>,
++    /// set for on-device queues (CL_QUEUE_ON_DEVICE)
++    pub dev_queue: Option<DeviceQueue>,
+     state: Mutex<QueueState>,
+     _thread_worker: JoinHandle<()>,
+     _thrd_signal: JoinHandle<()>,
+@@ -370,6 +451,7 @@ impl Queue {
+         device: &'static Device,
+         props: cl_command_queue_properties,
+         props_v2: Properties<cl_queue_properties>,
++        dev_queue: Option<DeviceQueue>,
+     ) -> CLResult<Arc<Queue>> {
+         // If CL_QUEUE_PRIORITY_KHR is not specified, the default priority CL_QUEUE_PRIORITY_MED_KHR
+         // is used.
+@@ -394,6 +476,7 @@ impl Queue {
+             device: device,
+             props: props,
+             props_v2: props_v2,
++            dev_queue: dev_queue,
+             state: Mutex::new(QueueState {
+                 pending: Vec::new(),
+                 last: Weak::new(),
+diff --git a/src/gallium/frontends/rusticl/mesa/pipe/context.rs b/src/gallium/frontends/rusticl/mesa/pipe/context.rs
+index 76c7e1553d5..67ce7bde197 100644
+--- a/src/gallium/frontends/rusticl/mesa/pipe/context.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/context.rs
+@@ -79,6 +79,26 @@ impl PipeContext {
+         PipeScreen::from_raw(&unsafe { self.pipe().as_ref() }.screen)
+     }
+ 
++    /// buffer_subdata on a borrowed resource
++    pub fn buffer_subdata_ref(
++        &self,
++        res: &PipeResource,
++        offset: c_uint,
++        data: *const c_void,
++        size: c_uint,
++    ) {
++        unsafe {
++            self.pipe.as_ref().buffer_subdata.unwrap()(
++                self.pipe.as_ptr(),
++                res.as_mut_ptr(),
++                pipe_map_flags::PIPE_MAP_WRITE.0,
++                offset,
++                size,
++                data,
++            )
++        }
++    }
++
+     pub fn buffer_subdata(
+         &self,
+         res: &PipeResourceOwned,
+diff --git a/src/gallium/frontends/rusticl/mesa/pipe/resource.rs b/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
+index b145b9aa255..af81bb47992 100644
+--- a/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
+@@ -331,7 +331,11 @@ impl PipeResource {
+         this.as_mut_ptr().cast()
+     }
+ 
+-    fn as_mut_ptr(&self) -> *mut pipe_resource {
++    pub fn width(&self) -> u32 {
++        self.0.width0
++    }
++
++    pub(super) fn as_mut_ptr(&self) -> *mut pipe_resource {
+         (&self.0 as *const pipe_resource).cast_mut()
+     }
+ 
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.c b/src/gallium/frontends/rusticl/rusticl_nir.c
+index 3a1c01ac740..ecd2f94818a 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -83,6 +83,9 @@ rusticl_lower_intrinsics_instr(
+     case nir_intrinsic_load_global_base_ptr:
+         /* program-scope global variables: the buffer of the program */
+         return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->program_globals_loc));
++    case nir_intrinsic_load_default_queue_cl:
++        /* device-side enqueue: the buffer of the default on-device queue */
++        return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->default_queue_loc));
+     case nir_intrinsic_load_constant_base_ptr:
+         return nir_load_var(b, nir_find_variable_with_location(b->shader, nir_var_uniform, state->const_buf_loc));
+     case nir_intrinsic_load_printf_buffer_address:
+@@ -846,3 +849,21 @@ rusticl_has_global_pointer_initializers(nir_shader *nir)
+    }
+    return false;
+ }
++
++/* Whether the kernel can enqueue kernels or reads the default on-device
++ * queue (vtn_handle_device_enqueue)
++ */
++bool
++rusticl_uses_default_queue(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic &&
++                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_default_queue_cl)
++               return true;
++         }
++      }
++   }
++   return false;
++}
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.h b/src/gallium/frontends/rusticl/rusticl_nir.h
+index 233adfe150b..0857ae153f4 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -19,6 +19,7 @@ struct rusticl_lower_state {
+     size_t shared_size_loc;
+     size_t enqueued_local_size_loc;
+     size_t program_globals_loc;
++    size_t default_queue_loc;
+ };
+ 
+ bool rusticl_lower_intrinsics(nir_shader *nir, struct rusticl_lower_state *state);
+@@ -47,3 +48,4 @@ unsigned rusticl_gather_global_relocs(nir_shader *nir, struct rusticl_global_rel
+                                       unsigned max);
+ bool rusticl_has_global_pointer_initializers(nir_shader *nir);
+ bool rusticl_lower_pipes(nir_shader *nir);
++bool rusticl_uses_default_queue(nir_shader *nir);

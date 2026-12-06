@@ -147,7 +147,8 @@ interrupts are not sent yet.
 ### Networking
 
 - Gigabit Ethernet receive fix for this board (some boots had no working receive path).
-- Jumbo frames up to MTU 4070, and a fix for the receive threshold setting of the Ethernet controller.
+- Jumbo frames up to 16 KB (MTU 16356, the datasheet limit), and a fix for the receive threshold setting of the
+  Ethernet controller.
 - Pause frames from the link partner are no longer passed up and counted as dropped packets.
 - A fix for the Ethernet PHY's 25 MHz clock.
 - WiFi and Bluetooth (UWE5622): no mainline driver exists; the build uses the out-of-tree vendor driver with our
@@ -321,8 +322,7 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   dropped frames and the picture right, using 240 MB instead of 590 MB when played on its own. In the full test
   below, run right after mpv played the same clip, it timed out in the decoder (being checked). 10-bit 4K HEVC
   shows the right picture but is still slow.
-  In the build, not yet tested on the board (job queued): kmssink keeps the display's pixel aspect ratio over a
-  mode change.
+  kmssink keeps the display's pixel aspect ratio over a mode change: passed on the board (2026-12-05).
 - Full video test on the TV (112 cases: GStreamer and three mpv output modes, 1080p and 4K, judged by the camera),
   run 2026-11-26 with the packaged compressed-frame change: 24 of 103 judged cases pass, mostly failing on dropped
   frames. Open: 4K playback at 30 fps and above drops frames or is too slow in every player, mpv's overlay output
@@ -347,8 +347,11 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   in 3 of 10 runs, because mpv's own code is read back from the card; a different SD scheduler did not help
   (2026-12-01). Locking mpv's pages in memory did not stop the page-fault waits (0.04-0.28 s in 5 of 10 runs,
   no dropped frames in that run either way); being investigated.
-  Now in the build, not yet tested on the board (job queued): GStreamer's playbin3 reads a local file 10 s ahead,
-  and mpv locks the pages it used in memory with its own `--mlock` option.
+  2026-12-05, both changes tested on the board under the same SD write bursts: GStreamer's playbin3,
+  reading a local file 10 s ahead, dropped 0 frames (812 and 3615 without the change). mpv with `--mlock` no
+  longer waits on page faults but still drops frames (87 in one 4K HEVC run): SD reads wait 7-16 s behind the
+  queued writes. Cause found (reads queue behind every write with the "none" I/O scheduler); a scheduler fix
+  is being tested.
 - HDMI CEC: the test bench switches the TV on and to the board's input with it.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.
@@ -361,6 +364,14 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   the heat (26 of 52 hot watchdog resets needed the retry, 0 of 17 power cuts). Cause: the power controller keeps
   the DRAM supply on through a warm reset. A U-Boot change that switches it off for 200 ms first: 0 failures in 24
   hot watchdog resets on a test build.
+- Ethernet on the next image's kernel (2026-12-05/06): every Ethernet feature check passed on the board: TCP both
+  ways at MTU 1500 and at 16 KB jumbo frames (the only lost frames were counted by the test host's own adapter),
+  VLAN and QinQ up to the top MTU, the address filters, promiscuous mode, 10 and 100 Mbit/s half duplex, pause
+  frames sent and honoured; pause frames on the wire from the link partner are not tested (the test host sends
+  none). The combined U-Boot memory bus (MBUS) change lost 0 frames in 24 two-way runs.
+- TF-A change that parks the idle CPU cores at boot: H618 rev 2 boards panicked at every cold boot with it
+  (reported on Armbian). The fixed version on this H616: 10 of 10 cold boots, CPU suspend available, 1043 CPU
+  hotplug cycles in 5 minutes; the H618 rev 2 path itself cannot be run here.
 - CPU hotplug with the deep idle state: 5000 of 5000 cycles with the fixed TF-A (the old code reset the board in 3
   of 3 runs), 12 of 12 clean first core start-ups, 50 of 50 suspend cycles.
 

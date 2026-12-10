@@ -18,11 +18,11 @@ the frames still on the plane keep their own.
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/decode/vd_lavc.c                   | 7 +++++++
- video/out/gpu/hwdec.h                    | 3 +++
- video/out/gpu/video.c                    | 5 +++++
- video/out/hwdec/hwdec_drmprime_overlay.c | 9 +++++++++
- 4 files changed, 24 insertions(+)
+ video/decode/vd_lavc.c                   |  7 +++++++
+ video/out/gpu/hwdec.h                    |  3 +++
+ video/out/gpu/video.c                    |  5 +++++
+ video/out/hwdec/hwdec_drmprime_overlay.c | 11 +++++++++++
+ 4 files changed, 26 insertions(+)
 
 diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
 index 75a29aa..17e114d 100644
@@ -73,24 +73,26 @@ index 41ad619..a15f5ff 100644
  
  struct mp_image_params *gl_video_get_target_params_ptr(struct gl_video *p)
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index d970d05..c977855 100644
+index 1106b48..61d8130 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
-@@ -211,6 +211,13 @@ static void keep_handles(struct priv *p, struct drm_prime_framebuffer *fb,
+@@ -232,6 +232,15 @@ static void keep_handles(struct priv *p, struct drm_prime_framebuffer *fb,
      }
  }
  
 +static void overlay_reset(struct ra_hwdec *hw)
 +{
 +    struct priv *p = hw->priv;
-+    if (p->ctx)
++    if (p->ctx) {
 +        drop_kept_handles(p, p->num_kept_handles);
++        p->kept_pool = NULL;
++    }
 +}
 +
  static void set_current_frame(struct ra_hwdec *hw, struct drm_frame *frame)
  {
      struct priv *p = hw->priv;
-@@ -598,6 +605,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
+@@ -619,6 +628,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
      .device_type = AV_HWDEVICE_TYPE_DRM,
      .init = init_drmprime,
      .overlay_frame = overlay_frame,
@@ -98,7 +100,7 @@ index d970d05..c977855 100644
      .overlay_drawn = overlay_drawn,
      .uninit = uninit,
  };
-@@ -610,6 +618,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
+@@ -631,6 +641,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
      .device_type = AV_HWDEVICE_TYPE_V4L2REQUEST,
      .init = init_v4l2request,
      .overlay_frame = overlay_frame,

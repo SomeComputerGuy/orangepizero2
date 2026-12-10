@@ -21,11 +21,11 @@ Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
  video/out/gpu/hwdec.h                    |   4 +
- video/out/gpu/osd.c                      |  25 +++++
+ video/out/gpu/osd.c                      |  25 ++++
  video/out/gpu/osd.h                      |   1 +
  video/out/gpu/video.c                    |  16 +++
- video/out/hwdec/hwdec_drmprime_overlay.c | 120 +++++++++++++++++++++++
- 5 files changed, 166 insertions(+)
+ video/out/hwdec/hwdec_drmprime_overlay.c | 141 +++++++++++++++++++++++
+ 5 files changed, 187 insertions(+)
 
 diff --git a/video/out/gpu/hwdec.h b/video/out/gpu/hwdec.h
 index 83222ec..545baef 100644
@@ -146,7 +146,7 @@ index c0a1be8..41ad619 100644
      res = mp_image_alloc(mpfmt, params.w, params.h);
      if (!res)
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index bfa7dfc..d970d05 100644
+index bfa7dfc..1106b48 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -31,11 +31,13 @@
@@ -163,7 +163,7 @@ index bfa7dfc..d970d05 100644
  #include "video/mp_image.h"
  
  extern const struct m_sub_options drm_conf;
-@@ -66,8 +68,111 @@ struct priv {
+@@ -66,8 +68,132 @@ struct priv {
      uint32_t kept_handles[MAX_KEPT_HANDLES];
      int num_kept_handles;
      void *kept_pool; // the pool's AVHWFramesContext, as an identity only
@@ -171,6 +171,7 @@ index bfa7dfc..d970d05 100644
 +    // The part of its surface the draw plane shows while a frame is on the
 +    // video plane (all of it otherwise)
 +    bool draw_rc_set;
++    struct mp_rect draw_rc; // the rect last sent, valid while draw_rc_set
 +    struct mp_rect drawn_before[2]; // of the frames that may still be flipped
 +    bool draw_rc_usable; // the driver takes a draw plane smaller than the screen
  };
@@ -224,7 +225,7 @@ index bfa7dfc..d970d05 100644
 +    struct priv *p = hw->priv;
 +
 +    // Only the VO's own draw surface holds nothing but the OSD
-+    if (!hw->ra_ctx->vo || !p->ctx || !p->ctx->draw_plane || !p->draw_rc_usable ||
++    if (!hw->ra_ctx->vo || !p->ctx || !p->ctx->draw_plane ||
 +        !p->display_w || !p->display_h)
 +        return;
 +
@@ -235,6 +236,15 @@ index bfa7dfc..d970d05 100644
 +        return;
 +
 +    struct mp_rect full = {0, 0, size->width, size->height};
++
++    if (!p->draw_rc_usable) {
++        // The driver refused a part: show the plane whole instead. Sent with
++        // every frame while set: a flip that fails loses its request.
++        if (p->draw_rc_set)
++            set_draw_plane_rect(hw, request, full);
++        return;
++    }
++
 +    struct mp_rect rc = full;
 +    // drawn_before covers the frames a swapchain of this depth may still flip
 +    bool history = hw->ra_ctx->vo->opts->swapchain_depth <=
@@ -268,14 +278,25 @@ index bfa7dfc..d970d05 100644
 +    if (!p->draw_rc_set && mp_rect_equals(&rc, &full))
 +        return;
 +
++    // A rect the driver refuses would fail every flip: test a new partial
++    // rect first and fall back to the whole plane for good.
++    if (!mp_rect_equals(&rc, &full) && !mp_rect_equals(&rc, &p->draw_rc) &&
++        !test_draw_plane_rect(hw, rc))
++    {
++        MP_WARN(hw, "The draw plane refuses a part of its surface, showing it whole.\n");
++        p->draw_rc_usable = false;
++        rc = full;
++    }
++
 +    set_draw_plane_rect(hw, request, rc);
 +    p->draw_rc_set = true;
++    p->draw_rc = rc;
 +}
 +
  static void drop_kept_handles(struct priv *p, int num)
  {
      for (int n = 0; n < num; n++) {
-@@ -274,6 +379,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -274,6 +400,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
      }
  
      set_current_frame(hw, &next_frame);
@@ -284,7 +305,7 @@ index bfa7dfc..d970d05 100644
      return 0;
  
   fail:
-@@ -351,6 +458,17 @@ static int pre_init(struct ra_hwdec *hw)
+@@ -351,6 +479,17 @@ static int pre_init(struct ra_hwdec *hw)
  
      disable_video_plane(hw);
  
@@ -302,7 +323,7 @@ index bfa7dfc..d970d05 100644
      return 0;
  }
  
-@@ -480,6 +598,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
+@@ -480,6 +619,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
      .device_type = AV_HWDEVICE_TYPE_DRM,
      .init = init_drmprime,
      .overlay_frame = overlay_frame,
@@ -310,7 +331,7 @@ index bfa7dfc..d970d05 100644
      .uninit = uninit,
  };
  
-@@ -491,6 +610,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
+@@ -491,6 +631,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
      .device_type = AV_HWDEVICE_TYPE_V4L2REQUEST,
      .init = init_v4l2request,
      .overlay_frame = overlay_frame,

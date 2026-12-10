@@ -200,7 +200,7 @@ declare -A VERSION=(
   [systemd]=261.3-0ubuntu3
   [libdrm]=2.4.134-3
 )
-declare -A REV=([ffmpeg]=21 [mpv]=7 [gst-plugins-bad1.0]=13 [gst-plugins-good1.0]=7 [gst-plugins-base1.0]=1 [mesa]=3 [plymouth]=1 [systemd]=1 [libdrm]=1)
+declare -A REV=([ffmpeg]=21 [mpv]=8 [gst-plugins-bad1.0]=13 [gst-plugins-good1.0]=7 [gst-plugins-base1.0]=1 [mesa]=3 [plymouth]=1 [systemd]=1 [libdrm]=1)
 # Sources built from a newer upstream release than the archive has: the archive source package whose debian/
 # directory is used (patches/<dir>/debian/*.patch adapt it), and the upstream tarballs unpacked in place of its
 # source ("file sha256 directory url" per tarball; directory relative to the source tree)

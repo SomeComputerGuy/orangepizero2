@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c1f44d4a20543b3cc659e71d6bd7a26de0f30de0 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 19:26:01 +0000
 Subject: [PATCH 307/309] v4l2codecs: h264dec: Output the cedrus AFBC format
@@ -12,11 +12,12 @@ crop meta fails the allocation, as with H.265.
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- sys/v4l2codecs/gstv4l2codech264dec.c | 24 ++++++++++++++++++++++++
- 1 file changed, 24 insertions(+)
+ sys/v4l2codecs/gstv4l2codech264dec.c | 48 ++++++++++++++++++++++++++++
+ sys/v4l2codecs/gstv4l2decoder.c      |  9 +++---
+ 2 files changed, 53 insertions(+), 4 deletions(-)
 
 diff --git a/sys/v4l2codecs/gstv4l2codech264dec.c b/sys/v4l2codecs/gstv4l2codech264dec.c
-index f868c32..b08d1f1 100644
+index f868c32..19b78d9 100644
 --- a/sys/v4l2codecs/gstv4l2codech264dec.c
 +++ b/sys/v4l2codecs/gstv4l2codech264dec.c
 @@ -231,6 +231,7 @@ gst_v4l2_codec_h264_dec_open (GstVideoDecoder * decoder)
@@ -27,7 +28,38 @@ index f868c32..b08d1f1 100644
  
    if (!gst_v4l2_decoder_get_controls (self->decoder, control,
            G_N_ELEMENTS (control))) {
-@@ -475,6 +476,14 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
+@@ -391,6 +392,30 @@ gst_v4l2_codec_h264_dec_negotiate (GstVideoDecoder * decoder)
+   gst_caps_unref (filter);
+   GST_DEBUG_OBJECT (self, "Peer supported formats: %" GST_PTR_FORMAT, caps);
+ 
++  /* A format that puts rows above the picture (cedrus AFBC) can only be
++   * shown by a peer with GstVideoCropMeta. Without it, select a format
++   * without rows above the picture (NV12) instead of failing allocation
++   * with the AFBC format already selected. */
++  {
++    GstQuery *query;
++    GstCaps *query_caps;
++    gboolean has_crop_meta = FALSE;
++
++    query_caps = gst_caps_copy (caps);
++    query_caps = gst_caps_fixate (query_caps);
++    query = gst_query_new_allocation (query_caps, TRUE);
++    if (gst_pad_peer_query (decoder->srcpad, query))
++      has_crop_meta =
++          gst_query_find_allocation_meta (query,
++          GST_VIDEO_CROP_META_API_TYPE, NULL);
++    gst_query_unref (query);
++    gst_caps_unref (query_caps);
++
++    gst_v4l2_decoder_set_crops_picture_top (self->decoder, has_crop_meta);
++    GST_DEBUG_OBJECT (self, "Downstream crop meta support: %s",
++        has_crop_meta ? "yes" : "no");
++  }
++
+   if (!gst_v4l2_decoder_select_src_format (self->decoder, caps,
+           &self->vinfo_drm)) {
+     GST_ELEMENT_ERROR (self, CORE, NEGOTIATION,
+@@ -475,6 +500,14 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
      return FALSE;
    }
  
@@ -42,7 +74,7 @@ index f868c32..b08d1f1 100644
    /* Check if we can zero-copy buffers */
    if (!has_videometa) {
      GstVideoInfo ref_vinfo;
-@@ -526,6 +535,11 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
+@@ -526,6 +559,11 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
        gst_v4l2_codec_pool_new (self->src_allocator, &self->vinfo_drm);
  
  no_internal_changes:
@@ -54,7 +86,7 @@ index f868c32..b08d1f1 100644
    /* Our buffer pool is internal, we will let the base class create a video
     * pool, and use it if we are running out of buffers or if downstream does
     * not support GstVideoMeta */
-@@ -1196,6 +1210,16 @@ gst_v4l2_codec_h264_dec_ensure_output_buffer (GstV4l2CodecH264Dec * self,
+@@ -1196,6 +1234,16 @@ gst_v4l2_codec_h264_dec_ensure_output_buffer (GstV4l2CodecH264Dec * self,
      return FALSE;
    }
  
@@ -71,3 +103,28 @@ index f868c32..b08d1f1 100644
    frame->output_buffer = buffer;
    return TRUE;
  }
+diff --git a/sys/v4l2codecs/gstv4l2decoder.c b/sys/v4l2codecs/gstv4l2decoder.c
+index 192da7a..2351185 100644
+--- a/sys/v4l2codecs/gstv4l2decoder.c
++++ b/sys/v4l2codecs/gstv4l2decoder.c
+@@ -888,12 +888,13 @@ gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+   GST_DEBUG_OBJECT (self, "Original caps: %" GST_PTR_FORMAT, caps);
+   caps = gst_v4l2_format_sort_caps (caps);
+ 
+-  /* In order of preference, skipping the formats that place the picture
+-   * where the element can't show it from */
+-  while (skip && !gst_caps_is_empty (caps)) {
++  /* In order of preference, skipping the formats we can't use (they place
++   * the picture where the element can't show it, the driver refuses them,
++   * or we can't handle them): a later format may still work */
++  while (!ret && !gst_caps_is_empty (caps)) {
+     ret = gst_v4l2_decoder_try_select_src_format (self, caps, vinfo_drm,
+         &skip);
+-    if (skip)
++    if (!ret)
+       gst_caps_remove_structure (caps, 0);
+   }
+   gst_caps_unref (caps);
+-- 
+2.55.0
+

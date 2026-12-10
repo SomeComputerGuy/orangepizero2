@@ -17,11 +17,11 @@ of another pool arrives or the overlay is cleared.
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/out/hwdec/hwdec_drmprime_overlay.c | 49 ++++++++++++++++++++++++
- 1 file changed, 49 insertions(+)
+ video/out/hwdec/hwdec_drmprime_overlay.c | 55 ++++++++++++++++++++++++
+ 1 file changed, 55 insertions(+)
 
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 05a3252..bfa7dfc 100644
+index 05a3252..32b1fc2 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -40,6 +40,8 @@
@@ -33,7 +33,7 @@ index 05a3252..bfa7dfc 100644
  struct drm_frame {
      struct drm_prime_framebuffer fb;
      struct mp_image *image; // associated mpv image
-@@ -59,8 +61,51 @@ struct priv {
+@@ -59,8 +61,58 @@ struct priv {
      int display_w, display_h;
  
      struct drm_prime_handle_refs handle_refs;
@@ -55,6 +55,13 @@ index 05a3252..bfa7dfc 100644
 +    p->num_kept_handles -= num;
 +    memmove(p->kept_handles, p->kept_handles + num,
 +            p->num_kept_handles * sizeof(p->kept_handles[0]));
++}
++
++static void drop_all_kept_handles(struct priv *p)
++{
++    if (p->ctx)
++        drop_kept_handles(p, p->num_kept_handles);
++    p->kept_pool = NULL;
 +}
 +
 +static void keep_handles(struct priv *p, struct drm_prime_framebuffer *fb,
@@ -85,7 +92,7 @@ index 05a3252..bfa7dfc 100644
  static void set_current_frame(struct ra_hwdec *hw, struct drm_frame *frame)
  {
      struct priv *p = hw->priv;
-@@ -195,6 +240,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -195,6 +247,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
                  ret = -1;
                  goto fail;
              }
@@ -93,20 +100,19 @@ index 05a3252..bfa7dfc 100644
  
              if (request) {
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "FB_ID", next_frame.fb.fb_id);
-@@ -224,6 +270,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -224,6 +277,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
  
          while (p->old_frame.fb.fb_id)
            set_current_frame(hw, NULL);
-+        drop_kept_handles(p, p->num_kept_handles);
++        drop_all_kept_handles(p);
      }
  
      set_current_frame(hw, &next_frame);
-@@ -240,6 +287,8 @@ static void uninit(struct ra_hwdec *hw)
+@@ -240,6 +294,7 @@ static void uninit(struct ra_hwdec *hw)
  
      disable_video_plane(hw);
      set_current_frame(hw, NULL);
-+    if (p->ctx)
-+        drop_kept_handles(p, p->num_kept_handles);
++    drop_all_kept_handles(p);
  
      hwdec_devices_remove(hw->devs, &p->hwctx);
      av_buffer_unref(&p->hwctx.av_device_ref);

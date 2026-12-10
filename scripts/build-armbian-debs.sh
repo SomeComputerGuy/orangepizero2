@@ -1,5 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# On a shared build host with buildq installed: wait for a build slot, then run inside it.
+[ -n "${BUILDQ_IN:-}" ] || ! command -v buildq > /dev/null || exec buildq -n build-armbian-debs -- "$(readlink -f "$0")" "$@"
 # Build the Armbian packages that armbian-config's desktop install (configng common.yaml, every DE) takes from
 # apt.armbian.com, which this image does not use (SKIP_ARMBIAN_REPO=yes: no stonking suite there):
 #   armbian-firstrun-gui                         graphical first-run wizard (Rust/Slint on DRM/KMS); it writes
@@ -42,7 +44,7 @@ SRC=$TOP/build/armbian-external
 SUITE=stonking
 MIRROR=http://ports.ubuntu.com/ubuntu-ports
 export TMPDIR=${OPIZ2_MEDIA_TMPDIR:-/var/tmp}   # disk, world-traversable for the unshared root
-JOBS=${MEDIA_JOBS:-10}
+JOBS=${MEDIA_JOBS:-${BUILDQ_JOBS:-10}}
 FORCE=0
 [ "${1:-}" = --force ] && FORCE=1
 

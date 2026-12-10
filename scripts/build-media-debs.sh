@@ -1,5 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# On a shared build host with buildq installed: wait for a build slot, then run inside it.
+[ -n "${BUILDQ_IN:-}" ] || ! command -v buildq > /dev/null || exec buildq -n build-media-debs -- "$(readlink -f "$0")" "$@"
 # Rebuild Ubuntu's media and GPU packages for arm64 (Orange Pi Zero2 images) with the patches in patches/<source>/:
 #   ffmpeg              V4L2 Request API (stateless decoder) hwaccels: Jernej Skrabec's v4l2request-mpeg4 series
 #                       (Kwiboo's hwaccels + VC-1 + MPEG-4) 00xx, shared 01xx, ours 02xx
@@ -123,7 +125,7 @@ COMPONENTS="main restricted universe multiverse"
 # mmdebstrap's chroot lives in $TMPDIR: the full ffmpeg build needs ~20 GB there. /tmp is a shared tmpfs on
 # this host, so default to /var/tmp (disk, world-traversable for the unshared root).
 export TMPDIR=${OPIZ2_MEDIA_TMPDIR:-/var/tmp}
-JOBS=${MEDIA_JOBS:-10}         # the host is shared; qemu-user runs one CPU per job
+JOBS=${MEDIA_JOBS:-${BUILDQ_JOBS:-10}}         # the host is shared; qemu-user runs one CPU per job
 MAINT=${OPIZ2_DEB_MAINT:-Orange Pi Zero2 build <opiz2@localhost>}   # changelog entry author, "Name <address>"
 # Archive version each patch set was made for, and our revision of it
 declare -A VERSION=(

@@ -1,0 +1,54 @@
+From 3166f4523bb7c31e18fdcc498d41fc5c284a21ab Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 4 Dec 2026 10:14:48 +0000
+Subject: [PATCH] fate/video: add an MPEG-1 full pel vector test
+
+The B-pictures have skipped macroblocks with non-zero vectors.
+
+Sample: mpeg1/full_pel.m1v (23333 bytes), 7 pictures of scrolled
+testsrc2 from a modified mpeg1video encoder that sets both full pel
+flags.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ tests/fate/video.mak          |  3 +++
+ tests/ref/fate/mpeg1-full-pel | 12 ++++++++++++
+ 2 files changed, 15 insertions(+)
+ create mode 100644 tests/ref/fate/mpeg1-full-pel
+
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index af9e37937c..f750a42e2b 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -294,6 +294,9 @@ fate-mjpeg-ticket3229: CMD = framecrc -idct simple -fflags +bitexact -i $(TARGET
+ FATE_VIDEO-$(call FRAMECRC, MVI, MOTIONPIXELS, SCALE_FILTER) += fate-motionpixels
+ fate-motionpixels: CMD = framecrc -i $(TARGET_SAMPLES)/motion-pixels/INTRO-partial.MVI -an -pix_fmt rgb24 -frames:v 111 -vf scale
+ 
++FATE_VIDEO-$(call FRAMECRC, MPEGVIDEO, MPEG1VIDEO, MPEGVIDEO_PARSER) += fate-mpeg1-full-pel
++fate-mpeg1-full-pel: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg1/full_pel.m1v
++
+ FATE_VIDEO-$(call FRAMECRC, MPEGTS, MPEG2VIDEO, MPEGVIDEO_PARSER) += fate-mpeg2-field-enc fate-mpeg2-ticket186
+ fate-mpeg2-field-enc: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg2/mpeg2_field_encoding.ts -an -frames:v 30
+ fate-mpeg2-ticket186: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg2/t.mpg -an
+diff --git a/tests/ref/fate/mpeg1-full-pel b/tests/ref/fate/mpeg1-full-pel
+new file mode 100644
+index 0000000000..648b86cefd
+--- /dev/null
++++ b/tests/ref/fate/mpeg1-full-pel
+@@ -0,0 +1,12 @@
++#tb 0: 1/25
++#media_type 0: video
++#codec_id 0: rawvideo
++#dimensions 0: 176x144
++#sar 0: 1/1
++0,          0,          0,        1,    38016, 0xc2d73cc0
++0,          1,          1,        1,    38016, 0x471c3a41
++0,          2,          2,        1,    38016, 0x3b4a3aa1
++0,          3,          3,        1,    38016, 0x91283068
++0,          4,          4,        1,    38016, 0x30a93539
++0,          5,          5,        1,    38016, 0x166a48f3
++0,          6,          6,        1,    38016, 0x6472405e
+-- 
+2.55.0
+

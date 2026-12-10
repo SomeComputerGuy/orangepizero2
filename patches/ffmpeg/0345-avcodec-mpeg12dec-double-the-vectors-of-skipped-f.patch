@@ -1,4 +1,4 @@
-From 0881a00aa44c8318f4e499b4337d8cb98a12a306 Mon Sep 17 00:00:00 2001
+From fca638c3f7ee6dd480fcac40d8f01ce297dc8cdd Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Fri, 4 Dec 2026 10:14:47 +0000
 Subject: [PATCH] avcodec/mpeg12dec: double the vectors of skipped full pel B
@@ -6,8 +6,9 @@ Subject: [PATCH] avcodec/mpeg12dec: double the vectors of skipped full pel B
 
 A skipped macroblock of an MPEG-1 B-picture reuses the vectors of the
 previous macroblock. With full_pel_forward_vector or
-full_pel_backward_vector set, these are in full pel units and were
-used as half pel vectors.
+full_pel_backward_vector set, last_mv holds them in full pel units and
+they were used as half pel vectors. The prediction then came from half
+the displacement, which showed as misplaced blocks in such B-pictures.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
@@ -36,3 +37,4 @@ index f1ced4fb56..cd76bd8bd2 100644
                  }
 -- 
 2.55.0
+

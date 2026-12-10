@@ -59,5 +59,6 @@ cf2636cc2eb806a2da9d392294ae36235647bd974cc0888fd484f2919cef5086  0341-avcodec-h
 fd9902b87186fcab1fb3541372cd2a08afb21ce03f5f1820288826975b681985  0343-avcodec-mjpegdec-hold-a-frame-back-for-the-V4L2-Reque.patch
 990bbb8f152a1f0b1e17dba72fbb36582a7cf6a35ccf376f817909f17f7bfa5e  0344-avutil-hwcontext_v4l2request-add-a-device-option-for.patch
 eccee239f34927e5ecc4499744ec7aaf2a52c73ca59be38f5fa0ca98760b494b  0345-avcodec-mpeg12dec-double-the-vectors-of-skipped-f.patch
+fca21fc82e88934e8c6ffb15a70785ae3aff29231f66f4cce0f2bb2801348a79  0346-avcodec-vp9-keep-the-hwaccel-across-key-frame-size-changes-too.patch
 bc4e47dc691c4aeb0a1da47504213ca2e0a53a0535211951e156332bf94232cb  debian/0001-debian-Enable-the-V4L2-Request-API-hwaccels-on-Linux.patch
-07430826ad3c21258a8829fb3d1c4b48880b60f3ce9cde38ed8ac2aaefcf7aeb  README.md
+fdbff5abd4a1031153ccda03cdce54a55cef41aa529f3cfb9a5a90f9f8e83c9c  README.md

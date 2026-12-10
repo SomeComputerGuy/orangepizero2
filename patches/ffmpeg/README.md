@@ -1,7 +1,7 @@
 # FFmpeg v4l2-request patches
 
 Base: Ubuntu `ffmpeg 7:8.1.2-2ubuntu2` (= FFmpeg tag n8.1.2). Applied in file-name order, appended to
-debian/patches/series (scripts/build-media-debs.sh). All 60 apply with fuzz 0 on the Ubuntu source.
+debian/patches/series (scripts/build-media-debs.sh). All 61 apply with fuzz 0 on the Ubuntu source.
 
 | range | source |
 |---|---|
@@ -39,6 +39,7 @@ debian/patches/series (scripts/build-media-debs.sh). All 60 apply with fuzz 0 on
 | 0343 | MJPEG decoder: each frame of the V4L2 Request API hwaccel is held back until the next image has been queued (AV_CODEC_CAP_DELAY; `-flags low_delay` turns it off), so the hardware decodes the next image while the application handles the frame: cedrus needs 29.5 ms for a 3840x2160 image, which left no room at 30 fps with one image at a time |
 | 0344 | device option `cached=1` (`-init_hw_device v4l2request=dec,cached=1 -hwaccel v4l2request -hwaccel_device dec`): for consumers that download or map the frames. The CAPTURE buffers are created with `V4L2_MEMORY_FLAG_NON_COHERENT` when the driver allows cache hints (cedrus with the kernel change fix/cedrus-capture-cache-hints), so the CPU reads cached memory; the kernel syncs the cache for each frame, which is why it is not the default. Ignored with `afbc=1` and on drivers without cache hints. mpv's `v4l2request-copy` sets it (patches/mpv 0007) |
 | 0345 | MPEG-1 B-pictures: the vectors of a skipped macroblock are doubled when full_pel_forward_vector / full_pel_backward_vector is set (software decoder; they were used as half pel vectors) |
+| 0346 | VP9: a key frame of a new size keeps the hwaccel across the size change too (resize in place via update_frame_size() like non-key frames since 0317, instead of reinitialising the session, which left old-size frames in a second session with its own CAPTURE pool and exhausted memory on repeated 4096x2304 key frames) |
 | debian/0001 | packaging: --enable-v4l2-request --enable-libudev |
 
 uAPIs expected by the add-on hwaccels (local copies in libavcodec/v4l2-stateless-*.h, used only when the kernel

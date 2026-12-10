@@ -1,0 +1,69 @@
+From e3b000639538f0a337f7dceb7c8688e2cf965307 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Thu, 10 Dec 2026 05:30:20 +0000
+Subject: [PATCH] avcodec/vp9: keep the hwaccel across key frame size changes
+ too
+
+update_size() reinitialised the hwaccel for a key frame of a new size,
+even when the pixel format was unchanged. Frames of the old session
+stay alive in the application and the reference slots, so each switch
+created a new session with its own CAPTURE pool: repeated 4096x2304
+key frames exhausted the 1 GB of an Allwinner H616 board.
+
+A key frame drops its references, but nothing in the session depends
+on them, and a frame that fits is already decoded in place. Call
+update_frame_size() for key frames too; on failure it still falls
+back to ff_get_format().
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ libavcodec/hwaccel_internal.h | 11 +++++------
+ libavcodec/vp9.c              |  9 +++++----
+ 2 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/libavcodec/hwaccel_internal.h b/libavcodec/hwaccel_internal.h
+index c90266b8e6..ad73ba4c91 100644
+--- a/libavcodec/hwaccel_internal.h
++++ b/libavcodec/hwaccel_internal.h
+@@ -162,12 +162,11 @@ typedef struct FFHWAccel {
+ 
+     /**
+      * Adapt the hwaccel to a new coded size (avctx->coded_width and
+-     * coded_height) of a stream whose next frames still predict from frames
+-     * of the previous size, e.g. a VP9 non-key frame with a new frame size.
+-     * Decoders call it instead of reinitialising the hwaccel with
+-     * ff_get_format(), which would discard the state those reference frames
+-     * depend on. Frames allocated before the call must stay valid as
+-     * references, frames allocated after it must hold the new size.
++     * coded_height), e.g. a VP9 frame with a new size. Decoders call it
++     * instead of reinitialising the hwaccel with ff_get_format(), which
++     * would leave frames of the previous size in a second session with
++     * its own buffer pool. Frames allocated before the call must stay
++     * valid, frames allocated after it must hold the new size.
+      *
+      * Optional. On failure (negative return) the decoder falls back to
+      * ff_get_format().
+diff --git a/libavcodec/vp9.c b/libavcodec/vp9.c
+index 947a056a68..760725d648 100644
+--- a/libavcodec/vp9.c
++++ b/libavcodec/vp9.c
+@@ -188,11 +188,12 @@ static int update_size(AVCodecContext *avctx, int w, int h)
+             return ret;
+ 
+         /*
+-         * A non-key frame with a new size predicts from frames of the
+-         * previous size: let the hwaccel adapt to the new size rather than
+-         * reinitialise it, which would discard the state of those frames.
++         * Resize the hwaccel in place: a non-key frame keeps its references,
++         * and frames of the old size may still be held by the application
++         * after a key frame, which reinitialising would leave in a second
++         * session with its own buffer pool.
+          */
+-        if (s->pix_fmt == s->gf_fmt && !s->s.h.keyframe &&
++        if (s->pix_fmt == s->gf_fmt &&
+             FF_HW_HAS_CB(avctx, update_frame_size) &&
+             FF_HW_SIMPLE_CALL(avctx, update_frame_size) >= 0)
+             goto size_updated;
+-- 
+2.55.0

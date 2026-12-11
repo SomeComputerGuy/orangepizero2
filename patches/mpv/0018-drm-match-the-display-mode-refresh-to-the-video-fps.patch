@@ -1,0 +1,226 @@
+From 60ebc17f3a92c9d3dc5c3eca013d3fd4907ce3da Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 11 Dec 2026 14:06:17 +0000
+Subject: [PATCH] drm: match the display mode refresh to the video fps
+
+With --drm-mode=preferred (the default) the display runs at the EDID preferred mode, typically 60 Hz, so a 30p video is scanned out twice as often as it has frames. On the H616 that doubles the display fetch and can starve the video engine.
+
+When a video starts, switch to a mode with the same resolution whose refresh is an integer multiple of the container fps and closest to it (30p on 30 Hz, 23.976p on 24 Hz), if the connector offers one. An explicit --drm-mode is left alone. The player tells the VO the fps with VOCTRL_SET_VIDEO_FPS.
+
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ DOCS/man/vo.rst        |   6 ++
+ player/video.c         |   4 ++
+ video/out/drm_common.c | 124 +++++++++++++++++++++++++++++++++++++++++
+ video/out/drm_common.h |   1 +
+ video/out/vo.h         |   1 +
+ 5 files changed, 136 insertions(+)
+
+diff --git a/DOCS/man/vo.rst b/DOCS/man/vo.rst
+index 814e1e4..73283e9 100644
+--- a/DOCS/man/vo.rst
++++ b/DOCS/man/vo.rst
+@@ -660,6 +660,12 @@ Available video output drivers are:
+         Use ``--drm-mode=help`` to get a list of available modes for all active
+         connectors.
+ 
++        With ``preferred``, when a video starts, mpv switches to a mode with
++        the same resolution whose refresh rate is an integer multiple of the
++        video frame rate and closest to it (e.g. a 23.976 fps video on a
++        3840x2160@23.976 mode), if the connector offers one. Any other
++        ``--drm-mode`` value is kept for the whole session.
++
+     ``--drm-draw-plane=<primary|overlay|N>``
+         Select the DRM plane to which video and OSD is drawn to, under normal
+         circumstances. The plane can be specified as ``primary``, which will
+diff --git a/player/video.c b/player/video.c
+index 84a4ea6..f48edbd 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -263,6 +263,10 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
+         vo_c->dec_src = track->dec->f->pins[0];
+         vo_c->filter->container_fps =
+             mp_decoder_wrapper_get_container_fps(track->dec);
++        if (mpctx->video_out) {
++            double fps = vo_c->filter->container_fps;
++            vo_control(mpctx->video_out, VOCTRL_SET_VIDEO_FPS, &fps);
++        }
+         vo_c->is_coverart = !!track->attached_picture;
+         vo_c->is_sparse = track->stream->still_image || vo_c->is_coverart;
+ 
+diff --git a/video/out/drm_common.c b/video/out/drm_common.c
+index 00d4567..d6e20dd 100644
+--- a/video/out/drm_common.c
++++ b/video/out/drm_common.c
+@@ -23,6 +23,7 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ #include <limits.h>
++#include <float.h>
+ #include <math.h>
+ #include <time.h>
+ #include <drm_fourcc.h>
+@@ -910,6 +911,124 @@ err:
+     return false;
+ }
+ 
++static bool mode_equal(const drmModeModeInfo *a, const drmModeModeInfo *b)
++{
++    return a->clock == b->clock &&
++        a->hdisplay == b->hdisplay && a->vdisplay == b->vdisplay &&
++        a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
++        a->htotal == b->htotal &&
++        a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end &&
++        a->vtotal == b->vtotal && a->flags == b->flags && a->type == b->type &&
++        strncmp(a->name, b->name, DRM_DISPLAY_MODE_LEN) == 0;
++}
++
++// Find a mode with the current resolution whose refresh is an integer
++// multiple of fps (within 1%, so 29.97 matches a 30.00 mode and vice versa),
++// preferring the lowest such refresh. Same resolution only: the framebuffers
++// and buffers sized for the current mode stay valid.
++static bool find_mode_for_fps(struct vo_drm_state *drm, double fps,
++                              drmModeModeInfo *out)
++{
++    if (!drm->connector || !(fps > 0) || isnan(fps))
++        return false;
++
++    int best_k = INT_MAX;
++    double best_err = DBL_MAX;
++    bool found = false;
++    for (unsigned int i = 0; i < drm->connector->count_modes; ++i) {
++        const drmModeModeInfo *mode = &drm->connector->modes[i];
++        if (mode->hdisplay != drm->mode.mode.hdisplay ||
++            mode->vdisplay != drm->mode.mode.vdisplay)
++            continue;
++        double refresh = mode_get_Hz(mode);
++        if (!(refresh > 0))
++            continue;
++        int k = (int)lround(refresh / fps);
++        if (k < 1)
++            continue;
++        double err = fabs(refresh - k * fps);
++        if (err > 0.01 * refresh)
++            continue;
++        if (k < best_k || (k == best_k && err < best_err)) {
++            best_k = k;
++            best_err = err;
++            *out = *mode;
++            found = true;
++        }
++    }
++    return found;
++}
++
++// With --drm-mode=preferred (the default), run the display at a refresh that
++// fits the video: 23.976p on a 24 Hz mode, 30p on 30/60 Hz. Scanning a 30p
++// video out at 60 Hz fetches every framebuffer twice, which can starve the
++// rest of the system. An explicit --drm-mode (index, WxH[@R] or highest) is
++// a user override and is never changed here.
++bool vo_drm_match_mode_to_fps(struct vo_drm_state *drm, double fps)
++{
++    struct drm_mode_spec parsed;
++    if (!parse_mode_spec(drm->opts->mode_spec, &parsed) ||
++        parsed.type != DRM_MODE_SPEC_PREFERRED)
++        return false;
++
++    drmModeModeInfo candidate;
++    if (!find_mode_for_fps(drm, fps, &candidate))
++        return false;
++    if (mode_equal(&candidate, &drm->mode.mode))
++        return true;
++
++    if (!drm->active) {
++        drm->mode.mode = candidate;
++        MP_INFO(drm, "Matched DRM mode to %g fps video: %s (%dx%d@%.2fHz)\n",
++                fps, candidate.name, candidate.hdisplay, candidate.vdisplay,
++                mode_get_Hz(&candidate));
++        return true;
++    }
++
++    vo_drm_wait_on_flip(drm);
++
++    drmModeModeInfo old_mode = drm->mode.mode;
++    drm_mode_destroy_blob(drm->fd, &drm->mode);
++    drm->mode.mode = candidate;
++    if (!drm_mode_ensure_blob(drm->fd, &drm->mode)) {
++        MP_ERR(drm, "Failed to create DRM mode blob for matched mode\n");
++        drm->mode.mode = old_mode;
++        drm_mode_ensure_blob(drm->fd, &drm->mode);
++        return false;
++    }
++
++    struct drm_atomic_context *atomic_ctx = drm->atomic_context;
++    drmModeAtomicReqPtr request = drmModeAtomicAlloc();
++    if (!request)
++        goto restore;
++    if (drm_object_set_property(request, atomic_ctx->connector, "CRTC_ID",
++                                drm->crtc_id) < 0 ||
++        drm_object_set_property(request, atomic_ctx->crtc, "MODE_ID",
++                                drm->mode.blob_id) < 0 ||
++        drm_object_set_property(request, atomic_ctx->crtc, "ACTIVE", 1) < 0)
++        goto restore_free;
++    if (drmModeAtomicCommit(drm->fd, request,
++                            DRM_MODE_ATOMIC_ALLOW_MODESET, NULL)) {
++        MP_ERR(drm, "Failed to commit matched DRM mode: %s\n",
++               mp_strerror(errno));
++        goto restore_free;
++    }
++    drmModeAtomicFree(request);
++    MP_INFO(drm, "Matched DRM mode to %g fps video: %s (%dx%d@%.2fHz)\n",
++            fps, candidate.name, candidate.hdisplay, candidate.vdisplay,
++            mode_get_Hz(&candidate));
++    return true;
++
++restore_free:
++    drmModeAtomicFree(request);
++restore:
++    MP_ERR(drm, "Keeping the previous DRM mode\n");
++    drm_mode_destroy_blob(drm->fd, &drm->mode);
++    drm->mode.mode = old_mode;
++    drm_mode_ensure_blob(drm->fd, &drm->mode);
++    return false;
++}
++
+ static int open_card_path(const char *path)
+ {
+     return open(path, O_RDWR | O_CLOEXEC);
+@@ -1040,6 +1159,11 @@ int vo_drm_control(struct vo *vo, int *events, int request, void *arg)
+         *(double*)arg = fps;
+         return VO_TRUE;
+     }
++    case VOCTRL_SET_VIDEO_FPS: {
++        if (vo_drm_match_mode_to_fps(drm, *(double *)arg) && events)
++            *events |= VO_EVENT_WIN_STATE;
++        return VO_TRUE;
++    }
+     case VOCTRL_GET_DISPLAY_RES: {
+         ((int *)arg)[0] = drm->mode.mode.hdisplay;
+         ((int *)arg)[1] = drm->mode.mode.vdisplay;
+diff --git a/video/out/drm_common.h b/video/out/drm_common.h
+index 4123e31..823a56f 100644
+--- a/video/out/drm_common.h
++++ b/video/out/drm_common.h
+@@ -160,6 +160,7 @@ bool vo_drm_init(struct vo *vo);
+ int vo_drm_control(struct vo *vo, int *events, int request, void *arg);
+ 
+ double vo_drm_get_display_fps(struct vo_drm_state *drm);
++bool vo_drm_match_mode_to_fps(struct vo_drm_state *drm, double fps);
+ bool vo_drm_set_hdr_metadata(struct vo *vo, bool force_sdr);
+ void vo_drm_set_monitor_par(struct vo *vo);
+ void vo_drm_uninit(struct vo *vo);
+diff --git a/video/out/vo.h b/video/out/vo.h
+index 160d860..bee4b5e 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -116,6 +116,7 @@ enum mp_voctrl {
+     VOCTRL_GET_ICC_PROFILE,             // bstr*
+     VOCTRL_GET_AMBIENT_LUX,             // double*
+     VOCTRL_GET_DISPLAY_FPS,             // double*
++    VOCTRL_SET_VIDEO_FPS,               // double* (container fps of the playing video)
+     VOCTRL_GET_HIDPI_SCALE,             // double*
+     VOCTRL_GET_DISPLAY_RES,             // int[2]
+     VOCTRL_GET_WINDOW_ID,               // int64_t*
+-- 
+2.55.0
+

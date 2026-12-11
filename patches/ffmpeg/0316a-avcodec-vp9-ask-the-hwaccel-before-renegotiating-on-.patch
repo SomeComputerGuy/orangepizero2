@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: marcos ashton <marcosashiglesias@gmail.com>
+Date: Sun, 8 Nov 2026 13:31:40 +0000
+Subject: [PATCH] avcodec/vp9: ask the hwaccel before renegotiating on a
+ size change
+
+Non-keyframes can change size and still use the references, so let
+a hwaccel that can decode the new size keep them.
+
+(cherry picked from commit 4df342e97d1e7aa6a902d89c7a9e2e9e62cea5e7)
+---
+ libavcodec/hwaccel_internal.h |  8 ++++++++
+ libavcodec/vp9.c              | 11 +++++++++--
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/hwaccel_internal.h b/libavcodec/hwaccel_internal.h
+index 8cf324adf0..d4ca6cd04f 100644
+--- a/libavcodec/hwaccel_internal.h
++++ b/libavcodec/hwaccel_internal.h
+@@ -178,6 +178,14 @@ typedef struct FFHWAccel {
+      * Callback to flush the hwaccel state.
+      */
+     void (*flush)(AVCodecContext *avctx);
++
++    /**
++     * Optional. Called before ff_thread_finish_setup() when the frame size
++     * changes but the references stay valid. Return 1 if the current session
++     * and frames context can decode a width x height frame, 0 or an error code
++     * to renegotiate.
++     */
++    int (*keep_on_resize)(AVCodecContext *avctx, int width, int height);
+ } FFHWAccel;
+ 
+ static inline const FFHWAccel *ffhwaccel(const AVHWAccel *codec)
+diff --git a/libavcodec/vp9.c b/libavcodec/vp9.c
+index db849f4511..01b7abffbf 100644
+--- a/libavcodec/vp9.c
++++ b/libavcodec/vp9.c
+@@ -186,7 +186,14 @@ static int update_size(AVCodecContext *avctx, int w, int h)
+         changed = 1;
+         if ((ret = ff_set_dimensions(avctx, w, h)) < 0)
+             return ret;
++    }
+ 
++    // Non-keyframes can change size and still use the references, so keep
++    // the hwaccel if it can decode the new size
++    int keep = changed && !s->s.h.keyframe && s->pix_fmt == s->gf_fmt &&
++               FF_HW_HAS_CB(avctx, keep_on_resize) &&
++               FF_HW_CALL(avctx, keep_on_resize, w, h) > 0;
++    if (changed && !keep) {
+         switch (s->pix_fmt) {
+         case AV_PIX_FMT_YUV420P:
+         case AV_PIX_FMT_YUV420P10:
+@@ -266,9 +273,9 @@ static int update_size(AVCodecContext *avctx, int w, int h)
+ 
+         avctx->pix_fmt = ret;
+         s->gf_fmt  = s->pix_fmt;
+-        s->w = w;
+-        s->h = h;
+     }
++    s->w = w;
++    s->h = h;
+ 
+     cols = (w + 7) >> 3;
+     rows = (h + 7) >> 3;
+-- 
+2.55.0
+

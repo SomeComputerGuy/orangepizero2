@@ -26,7 +26,6 @@ allocation (struct V4L2RequestBuffer); frames_uninit() no longer
 dereferences an uninitialised context, and closes the media device only
 when it was opened.
 
-Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
  libavutil/hwcontext_v4l2request.c          | 248 ++++++++++++++++++++-

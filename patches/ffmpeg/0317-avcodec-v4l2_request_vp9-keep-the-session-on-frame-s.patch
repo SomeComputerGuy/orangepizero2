@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Tue, 1 Dec 2026 04:23:11 +0000
+Subject: [PATCH] avcodec/v4l2_request_vp9: keep the session on frame
+ size changes
+
+VP9 non-key frames can change the frame size and keep their
+references. Reinitialising the hwaccel loses the references of a V4L2
+Request session.
+
+Implement FFHWAccel.keep_on_resize(): a frame that fits is decoded in
+place; for a larger one the queued requests complete and the CAPTURE
+buffers grow, if the hwaccel created the frames context.
+
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ libavcodec/v4l2_request.c     | 58 +++++++++++++++++++++++++++++++++++
+ libavcodec/v4l2_request.h     |  3 ++
+ libavcodec/v4l2_request_vp9.c |  1 +
+ 3 files changed, 62 insertions(+)
+
+diff --git a/libavcodec/v4l2_request.c b/libavcodec/v4l2_request.c
+index 6ba0d542c5..b5707bc7d2 100644
+--- a/libavcodec/v4l2_request.c
++++ b/libavcodec/v4l2_request.c
+@@ -590,6 +590,63 @@ void ff_v4l2_request_flush(AVCodecContext *avctx)
+     ff_mutex_unlock(&ctx->mutex);
+ }
+ 
++int ff_v4l2_request_keep_on_resize(AVCodecContext *avctx, int width, int height)
++{
++    V4L2RequestContext *ctx = v4l2_request_context(avctx);
++    AVHWFramesContext *hwfc;
++    struct pollfd pollfd;
++    int new_width, new_height, ret;
++
++    if (!ctx->fctxi || !ctx->frames_ref)
++        return 0;
++
++    hwfc = (AVHWFramesContext *)ctx->frames_ref->data;
++
++    // A frame that fits is decoded in place, the codec controls carry its size
++    if (width <= hwfc->width && height <= hwfc->height)
++        return 1;
++
++    // Larger buffers can only be added to a frames context of the hwaccel
++    if (!ctx->own_frames_ctx)
++        return 0;
++
++    // Queued requests use the current buffer layout, complete them first
++    ff_v4l2_request_flush(avctx);
++
++    pollfd = (struct pollfd) {
++        .fd = ctx->fctxi->video_fd,
++        .events = POLLIN,
++    };
++    ff_mutex_lock(&ctx->mutex);
++    while (ctx->queued_capture) {
++        ret = poll(&pollfd, 1, 2000);
++        if (ret <= 0)
++            break;
++
++        ret = v4l2_request_dequeue_buffer(ctx, ctx->fctxi->capture.format.type);
++        if (ret < 0 && ret != AVERROR(EAGAIN))
++            break;
++    }
++    if (ctx->queued_capture) {
++        ff_mutex_unlock(&ctx->mutex);
++        av_log(ctx, AV_LOG_ERROR, "Failed waiting on CAPTURE buffers before a frame size change\n");
++        return AVERROR(EINVAL);
++    }
++
++    // Grow the buffers in both dimensions, smaller frames are decoded in place
++    new_width = FFMAX(hwfc->width, width);
++    new_height = FFMAX(hwfc->height, height);
++    ret = avpriv_v4l2_request_frames_resize(hwfc, new_width, new_height);
++    ff_mutex_unlock(&ctx->mutex);
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_VERBOSE, "Failed to change the CAPTURE frame size to %dx%d: %s\n",
++               new_width, new_height, av_err2str(ret));
++        return ret;
++    }
++
++    return 1;
++}
++
+ static void v4l2_request_output_buffer_uninit(V4L2RequestOutputBuffer *output)
+ {
+     // Close the request associated with the OUTPUT buffer
+@@ -741,6 +798,7 @@ int ff_v4l2_request_init(AVCodecContext *avctx,
+     }
+ 
+     // Create frames context and allocate initial CAPTURE buffers
++    ctx->own_frames_ctx = !avctx->hw_frames_ctx;
+     ret = ff_decode_get_hw_frames_ctx(avctx, AV_HWDEVICE_TYPE_V4L2REQUEST);
+     if (ret < 0)
+         goto fail;
+diff --git a/libavcodec/v4l2_request.h b/libavcodec/v4l2_request.h
+index 8ddb478e0e..9efe71404a 100644
+--- a/libavcodec/v4l2_request.h
++++ b/libavcodec/v4l2_request.h
+@@ -52,6 +52,7 @@ typedef struct V4L2RequestContext {
+     uint64_t queued_capture;
+     struct v4l2_ext_control *init_controls;
+     int nb_init_controls;
++    bool own_frames_ctx;
+ } V4L2RequestContext;
+ 
+ typedef struct V4L2RequestPictureContext {
+@@ -99,6 +100,8 @@ int ff_v4l2_request_frame_params(AVCodecContext *avctx,
+                                  uint32_t pixelformat,
+                                  uint8_t bit_depth);
+ 
++int ff_v4l2_request_keep_on_resize(AVCodecContext *avctx, int width, int height);
++
+ int ff_v4l2_request_uninit(AVCodecContext *avctx);
+ 
+ int ff_v4l2_request_init(AVCodecContext *avctx,
+diff --git a/libavcodec/v4l2_request_vp9.c b/libavcodec/v4l2_request_vp9.c
+index e93937daf2..4fd88feb85 100644
+--- a/libavcodec/v4l2_request_vp9.c
++++ b/libavcodec/v4l2_request_vp9.c
+@@ -526,5 +526,6 @@ const FFHWAccel ff_vp9_v4l2request_hwaccel = {
+     .uninit             = ff_v4l2_request_uninit,
+     .priv_data_size     = sizeof(V4L2RequestContextVP9),
+     .frame_params       = v4l2_request_vp9_frame_params,
++    .keep_on_resize     = ff_v4l2_request_keep_on_resize,
+     .caps_internal      = HWACCEL_CAP_ASYNC_SAFE,
+ };
+-- 
+2.55.0
+

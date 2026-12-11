@@ -1,7 +1,7 @@
 # FFmpeg v4l2-request patches
 
 Base: Ubuntu `ffmpeg 7:8.1.2-2ubuntu2` (= FFmpeg tag n8.1.2). Applied in file-name order, appended to
-debian/patches/series (scripts/build-media-debs.sh). All 63 apply with fuzz 0 on the Ubuntu source.
+debian/patches/series (scripts/build-media-debs.sh). All 64 apply with fuzz 0 on the Ubuntu source.
 
 | range | source |
 |---|---|
@@ -17,7 +17,7 @@ debian/patches/series (scripts/build-media-debs.sh). All 63 apply with fuzz 0 on
 | 0312 | AFBC fourcc fallbacks for distro headers |
 | 0313 | AVS2 decoder output hold-back for asynchronous hwaccels (two decode requests in flight on v4l2request; `-flags low_delay` turns it off) |
 | 0314 | MPEG-4 field quarter-sample MC mirrors the 16x8 block at its edges, not in the middle (ISO/IEC 14496-2 7.6.2.2; software decoder; matches the ISO/IEC 14496-5 reference decoder on the interlaced qpel vectors). Shared with the Orange Pi 5 build |
-| 0315-0317 | Shared with the Orange Pi 5 build: 64-bit CAPTURE buffer index mask (cedrus allows 64 CAPTURE buffers); change the frame size of a running session (VIDIOC_REMOVE_BUFS); VP9 keeps the hwaccel across frame size changes of non-key frames (smaller frames decoded in place, larger ones grow the CAPTURE buffers) |
+| 0315-0317 | Shared with the Orange Pi 5 build (shared-media 2b5e6ad): 64-bit CAPTURE buffer index mask (cedrus allows 64 CAPTURE buffers); change the frame size of a running session (VIDIOC_REMOVE_BUFS); 0316a backports PR 25360's `FFHWAccel.keep_on_resize()` ask in vp9.c (4df342e97d, Marcos Ashton); 0317 rev 2 implements it for V4L2 Request VP9 (smaller frames decoded in place, larger ones grow the CAPTURE buffers), replacing rev 1's `update_frame_size()` |
 | 0319 | AVS2: pictures are output at the encoding precision, not the sample precision (a Main10 stream coding 8-bit samples at 10 bits gives 10-bit frames, as the kernel uAPI and cedrus decode them). Shared with the Orange Pi 5 build |
 | 0320 | crop the decoder's compose offset (cedrus H.265 AFBC is stored 4 lines down; kernel compose rectangle) |
 | 0321 | frames decoded in place (smaller VP9 inter frames) get the line stride the driver reports with VIDIOC_TRY_FMT for their size (cedrus: the stride of a frame of that width); downloads copy the frame's own size |
@@ -39,7 +39,7 @@ debian/patches/series (scripts/build-media-debs.sh). All 63 apply with fuzz 0 on
 | 0343 | MJPEG decoder: each frame of the V4L2 Request API hwaccel is held back until the next image has been queued (AV_CODEC_CAP_DELAY; `-flags low_delay` turns it off), so the hardware decodes the next image while the application handles the frame: cedrus needs 29.5 ms for a 3840x2160 image, which left no room at 30 fps with one image at a time |
 | 0344 | device option `cached=1` (`-init_hw_device v4l2request=dec,cached=1 -hwaccel v4l2request -hwaccel_device dec`): for consumers that download or map the frames. The CAPTURE buffers are created with `V4L2_MEMORY_FLAG_NON_COHERENT` when the driver allows cache hints (cedrus with the kernel change fix/cedrus-capture-cache-hints), so the CPU reads cached memory; the kernel syncs the cache for each frame, which is why it is not the default. Ignored with `afbc=1` and on drivers without cache hints. mpv's `v4l2request-copy` sets it (patches/mpv 0007) |
 | 0345 | MPEG-1 B-pictures: the vectors of a skipped macroblock are doubled when full_pel_forward_vector / full_pel_backward_vector is set (software decoder; they were used as half pel vectors). Upstream since PR 26631 (fca638c3f7, 2026-12-10); this file is that commit — drop 0345+0347 when the base contains them |
-| 0346 | VP9: a key frame of a new size keeps the hwaccel across the size change too (resize in place via update_frame_size() like non-key frames since 0317, instead of reinitialising the session, which left old-size frames in a second session with its own CAPTURE pool and exhausted memory on repeated 4096x2304 key frames) |
+| 0346 | VP9: a key frame of a new size keeps the hwaccel across the size change too (decoded in place via `keep_on_resize()` like non-key frames since 0316a/0317 rev 2, instead of reinitialising the session, which left old-size frames in a second session with its own CAPTURE pool and exhausted memory on repeated 4096x2304 key frames) |
 | 0347 | FATE test for 0345: `fate-mpeg1-full-pel` (upstream 3166f4523bb7, PR 26631; the sample `mpeg1/full_pel.m1v` is external) |
 | debian/0001 | packaging: --enable-v4l2-request --enable-libudev |
 
@@ -48,4 +48,4 @@ headers lack them): VC-1 600-604 + profile/level 660-661, MPEG-4 700-704, H.263 
 MPEG-1 flags in the MPEG-2 controls. For MPEG-1, 0304 probes `V4L2_PIX_FMT_MPEG1_SLICE` ('MG1S', 0x5331474d), so
 kernels whose decoders only offer `V4L2_PIX_FMT_MPEG2_SLICE` fall back to software.
 
-Trailers: third-party patches unchanged; our own patches carry `Assisted-by: LLM` and a `Signed-off-by`.
+Trailers: third-party patches unchanged; our own patches carry a `Signed-off-by` (0316/0317/0321 as exported from shared-media carry no `Assisted-by`).

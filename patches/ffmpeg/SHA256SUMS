@@ -36,11 +36,12 @@ afcc610ee31ca978e5f35205410d654ebba4cdc59ffdd984ec10c9f8088b5ff4  0311-fate-sour
 251cdec797b0d461449726d9024abf2bb08c451e19e41d2ace92c487737b9d9c  0313-avcodec-avs2dec-return-a-picture-only-after-the-next.patch
 65b02726ff893a1285e2cdb3f0eb2d942860c4a302301e84641f35e4bbc2ada4  0314-avcodec-mpegvideo_motion-mirror-the-16x8-block-of-fi.patch
 d8705ab6307c5e4c44fa263b0e5f5ca746716e975fe54eedbee7847c707905fc  0315-avcodec-v4l2_request-track-CAPTURE-buffer-indices-ab.patch
-c4bd3bcdd1502171b4d0c759a6ec05fad63d6ad41e62998257036c28153ac2f9  0316-avutil-hwcontext_v4l2request-change-the-frame-size-o.patch
-6358e3d8c2b9697acb2da4d43007543014e92c696f2aa5f1988b3e8c387cfc35  0317-avcodec-vp9-keep-the-hwaccel-across-frame-size-chang.patch
+82c7ab8015a84fa52c36bb5ccb20910cf3a1e26e5f835fc841d039c9fca357be  0316a-avcodec-vp9-ask-the-hwaccel-before-renegotiating-on-.patch
+095a31c7281da99566a0559249c5841c7fd18c8ad5b3c80b0817ea5e8db06ee8  0316-avutil-hwcontext_v4l2request-change-the-frame-size-o.patch
+43a4dbf39c443c10935b30549ef3ccad126a8daa16d86fbcb26243028be34943  0317-avcodec-v4l2_request_vp9-keep-the-session-on-frame-s.patch
 5a7efa6310ed1f99aa6d1ae9867941f953bc35f64820779d1a12ad250e16d376  0319-avcodec-avs2dec-output-pictures-at-the-encoding-prec.patch
 55c5a4fbbc5289022e9ea96f929fd75d78622b5f01adaf362c231ceb8f0d4cad  0320-avutil-hwcontext_v4l2request-crop-the-decoder-s-com.patch
-3ff1f02ad36815b91a046cdb6a12e364833a3b0663e4e7c50fd02da56c14716f  0321-avcodec-v4l2_request-describe-frames-decoded-in-plac.patch
+e267551f58717a69537007e34ec954b7822ed1a33468c545be9f4cc5a66adcbd  0321-avcodec-v4l2_request-describe-frames-decoded-in-plac.patch
 7b50512d79f18b6cae90dfd7f5ba1e848d51616ee570b74ae59de7db141e4dc6  0322-avutil-hwcontext_v4l2request-accept-frames-smaller-t.patch
 9227ebf45320c33a22ca336060e50c328e4e9b0a7a1cf56eda2563b9527c9030  0323-avcodec-v4l2_request-keep-returning-frames-of-a-clos.patch
 6d8b5f301e37271e5b1ae5cbf18278f7215fcae4b7063846b3c4a2b5b44365e3  0324-avutil-hwcontext_v4l2request-decode-scaled-down-when.patch
@@ -59,7 +60,7 @@ cf2636cc2eb806a2da9d392294ae36235647bd974cc0888fd484f2919cef5086  0341-avcodec-h
 fd9902b87186fcab1fb3541372cd2a08afb21ce03f5f1820288826975b681985  0343-avcodec-mjpegdec-hold-a-frame-back-for-the-V4L2-Reque.patch
 990bbb8f152a1f0b1e17dba72fbb36582a7cf6a35ccf376f817909f17f7bfa5e  0344-avutil-hwcontext_v4l2request-add-a-device-option-for.patch
 8d47244f512d2aa65b9d2a751544a83cb68a9e7cee263b04b1b46227ef60546b  0345-avcodec-mpeg12dec-double-the-vectors-of-skipped-f.patch
-fca21fc82e88934e8c6ffb15a70785ae3aff29231f66f4cce0f2bb2801348a79  0346-avcodec-vp9-keep-the-hwaccel-across-key-frame-size-changes-too.patch
+295025928773509f6605707dc7816bb766d1a2e9d42d33bcf1d44760d210e20a  0346-avcodec-vp9-keep-the-hwaccel-across-key-frame-size-changes-too.patch
 e38bc22e0c9e83dc22bf61c2cde5f8f22320ce04ffe45b003d1e44d335cd970f  0347-fate-video-add-an-MPEG-1-full-pel-vector-test.patch
 bc4e47dc691c4aeb0a1da47504213ca2e0a53a0535211951e156332bf94232cb  debian/0001-debian-Enable-the-V4L2-Request-API-hwaccels-on-Linux.patch
-97d40a330e06f845ed636e8f7f73410e9f33219763d05b89e9caf4a2f1a6b827  README.md
+ee6ac946e95815596dc6bda53002a314aed81c2f03621d99a54d18a99774d158  README.md

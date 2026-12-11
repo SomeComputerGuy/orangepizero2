@@ -1,11 +1,11 @@
-From 1052c4a8a3042096bc06d1d297fd0e2439ad8e0b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 8 Nov 2026 21:09:47 +0000
-Subject: [PATCH] avcodec/v4l2_request: describe frames decoded in place with
- the driver's stride
+Subject: [PATCH] avcodec/v4l2_request: describe frames decoded in place
+ with the driver's stride
 
 A VP9 inter frame smaller than the CAPTURE buffers is decoded in place
-(ff_v4l2_request_update_frame_size()). Drivers need not lay it out with
+(ff_v4l2_request_keep_on_resize()). Drivers need not lay it out with
 the line stride of the buffers: the Allwinner (Cedrus) VP9 hardware
 derives the line stride of every reference frame from the width of that
 reference, so the driver writes such a frame with the stride of a frame
@@ -28,7 +28,6 @@ would copy rows of the buffer width with the shorter line stride and
 fail the line size assertion of av_image_copy_plane(): copy the size of
 the frame only, clamped to the destination.
 
-Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
  libavcodec/v4l2_request.c         | 82 +++++++++++++++++++++++++++++++
@@ -37,7 +36,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  3 files changed, 95 insertions(+), 2 deletions(-)
 
 diff --git a/libavcodec/v4l2_request.c b/libavcodec/v4l2_request.c
-index 937e955..1528ed2 100644
+index 0a98545154..d758d9e455 100644
 --- a/libavcodec/v4l2_request.c
 +++ b/libavcodec/v4l2_request.c
 @@ -24,6 +24,9 @@
@@ -63,7 +62,7 @@ index 937e955..1528ed2 100644
 +
 +/*
 + * A frame smaller than the CAPTURE buffers is decoded in place, e.g. a VP9
-+ * inter frame with a new frame size (ff_v4l2_request_update_frame_size()).
++ * inter frame with a new frame size (ff_v4l2_request_keep_on_resize()).
 + * The driver may lay it out with the line stride of a frame of its own size
 + * rather than the one of the buffers (Cedrus does: its hardware derives the
 + * stride of every reference frame from the width of that reference), at the
@@ -144,7 +143,7 @@ index 937e955..1528ed2 100644
      fdd->hwaccel_priv = ctx;
      fdd->post_process = v4l2_request_post_process;
 diff --git a/libavcodec/v4l2_request.h b/libavcodec/v4l2_request.h
-index 0b7186b..9703cd8 100644
+index 9efe71404a..a1fac22716 100644
 --- a/libavcodec/v4l2_request.h
 +++ b/libavcodec/v4l2_request.h
 @@ -53,6 +53,12 @@ typedef struct V4L2RequestContext {
@@ -161,7 +160,7 @@ index 0b7186b..9703cd8 100644
  
  typedef struct V4L2RequestPictureContext {
 diff --git a/libavutil/hwcontext_v4l2request.c b/libavutil/hwcontext_v4l2request.c
-index 95551af..c1abe1c 100644
+index 95551af226..963e0ca362 100644
 --- a/libavutil/hwcontext_v4l2request.c
 +++ b/libavutil/hwcontext_v4l2request.c
 @@ -1374,8 +1374,13 @@ static int v4l2request_transfer_data_from(AVHWFramesContext *hwfc,
@@ -173,10 +172,13 @@ index 95551af..c1abe1c 100644
 +    /*
 +     * Copy the picture only: a frame decoded in place in larger CAPTURE
 +     * buffers can have a line stride shorter than the buffer width (see
-+     * ff_v4l2_request_update_frame_size()).
++     * ff_v4l2_request_keep_on_resize()).
 +     */
 +    map->width  = FFMIN(dst->width, src->width);
 +    map->height = FFMIN(dst->height, src->height);
  
      ret = av_frame_copy(dst, map);
      if (ret)
+-- 
+2.55.0
+

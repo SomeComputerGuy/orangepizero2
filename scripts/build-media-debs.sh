@@ -175,6 +175,15 @@ if [ "${1:-}" = --in-chroot ]; then
 fi
 # --- build recipe end
 
+# Drop inherited fds >2 (this script uses none): mmdebstrap hands apt its
+# download-status pipe as "cat >&$fd" in the chroot's dash, which rejects
+# fd>=10 ("Bad fd number"); buildq's scope payload inherits buildq's lock and
+# slot fds (8/9), pushing that pipe to fd>=10. buildq keeps its own copies.
+for p in /proc/self/fd/*; do
+  n=${p##*/}
+  case $n in 0|1|2) ;; *) eval "exec $n>&-" ;; esac
+done
+
 [ "$(id -u)" -ne 0 ] || { echo "run as your normal user (rootless build)"; exit 1; }
 SELF=$(readlink -f "$0")
 TOP=$(cd "$(dirname "$SELF")/.." && pwd)

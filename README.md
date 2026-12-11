@@ -4,7 +4,7 @@ A general-purpose Armbian build for the Orange Pi Zero2 (Allwinner H616, 1 GB RA
 the chip and the board works, and that every fix goes upstream. Until upstream has them, the fixes are carried here.
 
 - Ubuntu 26.10 ("stonking") userspace
-- Linux 7.3.x (Armbian `edge` branch plus our patch set; 7.3.4 as of 2026-11-13)
+- Linux 7.3.x (Armbian `edge` branch plus our patch set; 7.3.7 in the current test kernels, 2026-12-10)
 - U-Boot v2026.10, TF-A lts-v2.14.11 with native H616 suspend support
 - Mesa 26.3.0 with our Mali-G31 fixes (panfrost, panvk, rusticl)
 - FFmpeg, mpv and GStreamer rebuilt with hardware video decoding (V4L2 Request API)
@@ -37,9 +37,10 @@ are skipped when the packages are absent.
     ./build-all.sh OPIZ2_WIFI_REGDOM=US                    # all three variants
     ./build.sh OPIZ2_VARIANT=server OPIZ2_WIFI_REGDOM=US   # one variant
 
-Run as a normal user; the scripts ask for the sudo password once. `build.sh` first rebuilds the media and Mesa
-packages (`scripts/build-media-debs.sh`: rootless, needs `mmdebstrap` and qemu-user binfmt on the host; unchanged
-sources are skipped), then runs Armbian's `compile.sh`. For the desktop variant it also builds two Armbian packages
+Run as a normal user. `build.sh` first rebuilds the media and Mesa packages (`scripts/build-media-debs.sh`:
+FFmpeg, mpv and GStreamer cross-build in an amd64 arm64 chroot, the rest keeps the rootless mmdebstrap build;
+unchanged sources are skipped), then runs Armbian's `compile.sh` — in the LXD VM `armbian-build` as root when
+that VM exists (no sudo password then), otherwise with sudo. For the desktop variant it also builds two Armbian packages
 the desktop install needs and that are otherwise only on apt.armbian.com (`scripts/build-armbian-debs.sh`, same
 requirements). Images land in `armbian-build/output/images/`.
 
@@ -58,7 +59,7 @@ without one.
 
 ## Working here, not yet in mainline
 
-Mainline status as of 2026-11-13 (Linux 7.4-rc2, U-Boot, TF-A, Mesa and FFmpeg development branches). Everything in
+Mainline status as of 2026-12-11 (Linux, U-Boot, TF-A, Mesa and FFmpeg development heads). Everything in
 this section is in the current build and was verified on the board, either on an image or on a test kernel carrying
 the same patch. "Sent" means submitted upstream and not merged yet.
 
@@ -70,10 +71,10 @@ H616 UART series. Our patches sit on top of theirs.
 ### Hardware video decoding
 
 Mainline gained basic H616 video engine support in the Linux 7.4 development cycle. This build adds decoding of the
-formats below; the output matches the reference decoders. 4K playback without dropped frames is not proven on the
-TV yet: with the latest packages the players' own counts show 0 dropped frames on almost every 4K test clip (see
-Testing), using the compressed (AFBC) frame format, which a 4K60 screen needs because it takes much of the memory
-bandwidth.
+formats below; the output matches the reference decoders. 4K playback at 24 to 60 fps with 0 dropped frames is
+shown by the players' own counts with the current packages (see Testing), using the compressed (AFBC) frame
+format, which a 4K60 screen needs because it takes much of the memory bandwidth. The newest runs have no picture
+check (the capture card's still grab failed); the December TV run was judged by a camera (see Testing).
 
 - VP9 profile 0 and profile 2 (10-bit) up to 4K, including resolution changes inside a stream.
 - H.265 Main and Main10 up to 4K, and H.265 up to 6144x3456 (decoded at about 30 fps without a display); 6K 10-bit
@@ -82,17 +83,17 @@ bandwidth.
 - AVS2 (8-bit and 10-bit, up to 4K) and AVS/AVS+, with new kernel interfaces for both.
 - MPEG-4 Part 2, H.263 and Sorenson Spark up to 4080x2304; VC-1/WMV9; MPEG-1.
 - H.264 4:0:0 (monochrome) streams.
-- JPEG decoding in hardware (GStreamer only: mpv decodes MJPEG in software and drops most frames at 1080p60;
-  4K MJPEG plays at about 14 fps).
+- JPEG decoding in hardware (GStreamer and mpv; mpv plays 1080p60 and 4K30 MJPEG with 0 dropped frames in the
+  December runs).
 - The DI300 deinterlacer (board-tested 2026-11-03; later fixes not tested on the board).
 - FFmpeg and mpv (desktop variant) and GStreamer (every variant) built to use these decoders, with software
-  fallback for streams the hardware cannot decode. The last built image (before these packages) still drops frames
-  in mpv at 1080p60; the packages in this repository carry the fixes, not yet checked at 1080p60. VC-1, AVS and
-  AVS2 playback on a screen is not tested.
+  fallback for streams the hardware cannot decode; the fixes are board-checked at 1080p and 4K (see Testing).
+  VC-1, AVS and AVS2 playback on a screen is not tested.
 
 Upstream status: the new decoder interfaces (AVS, AVS2, MPEG-1, MPEG-4, VC-1) and our fixes are not sent yet; they
 depend on the unposted base work. One fix for the mainline VP8 decoder is sent (linux-media). The FFmpeg hardware
-decoding support depends on FFmpeg PR 20847, which is still open; five fixes for it are posted there.
+decoding support depends on FFmpeg PR 20847, which is still open; five fixes for it are posted there. The MPEG-1
+full-pel skipped-B fix is merged in FFmpeg (PR 26631, 2026-12-10); this build carries the upstream commits.
 
 ### Hardware video encoding
 
@@ -115,8 +116,9 @@ interface it uses is itself still under review.
 - GPU frequency scaling (306 to 600 MHz) with thermal throttling, and a supply voltage floor that prevents
   corrupted 4K video decoding while the GPU idles.
 
-Upstream status: the kernel GPU fixes are sent (dri-devel, v5), and a fix for the GPU's memory management unit
-interrupts is reviewed. The device tree changes are sent (v3). The Mesa
+Upstream status: the kernel GPU fixes are sent (dri-devel, v5) and passed again on the board on 2026-12-10
+(long-running jobs soft-stopped, fault handling), now in the image branch; a fix for the GPU's memory management
+unit interrupts is reviewed. The device tree changes are sent (v3). The Mesa
 fixes are not sent upstream; they are in [our Mesa fork](https://github.com/SomeComputerGuy/mesa).
 
 ### Display engine
@@ -141,7 +143,8 @@ Upstream status: not sent; most of it waits for the H616 display support itself 
 - Thermal sensor alarm and shutdown interrupts.
 
 Upstream status: the TF-A changes are in review (Gerrit 56325 and 56326, with the hotplug fix). Armbian merged
-the idle and suspend support (#11317) and the follow-up with the hotplug fix. The thermal
+the idle and suspend support (#11317), the follow-up with the hotplug fix, and the fix that does not park cores
+on the second die variant (#11716, 2026-12-07). The thermal
 interrupts are not sent yet.
 
 ### Networking
@@ -157,9 +160,10 @@ interrupts are not sent yet.
   a use after free when a command times out; both are fixed in the driver repository, as is recovery when the WiFi
   firmware restarts (these three come with the next image).
 
-Upstream status: the clock fix and an stmmac receive fix are applied. Ethernet device tree fix sent (v3), jumbo
-frames sent (net-next, v2; v3 waits for the MTU limit fix), the MTU limit fix sent (net, v2; v3 being reworked
-after review), the pause frame fix sent (net). The WiFi and Bluetooth fixes are merged in the vendor driver
+Upstream status: the clock fix, an stmmac receive fix, the fix that drops received MAC control frames and the
+dwmac-sun8i MDIO mux use-after-free fix are applied (net-next, 2026-12-07). Ethernet device tree fix sent (v3),
+jumbo frames sent (net-next, v2; v3 waits for the MTU limit fix), the MTU limit fix sent (net, v2; v3 being
+reworked after review). The WiFi and Bluetooth fixes are merged in the vendor driver
 repository (armbian/uwe5622).
 
 ### Boot and firmware
@@ -182,8 +186,10 @@ unmerged crypto engine clock patch and U-Boot does not take AI-written code.
 - The 56-bit high-speed timer and the two A/V sync counters.
 - UART FIFO configuration for the H616 (James Hilliard's series, tested here).
 
-Upstream status: AES-XTS, SPI dual read and the Zero2 SPI flash dual read device tree change are applied. The
-rest is not sent yet. The UART series is posted by its author.
+Upstream status: AES-XTS, the P-521 scalar multiplication fixes, SPI dual read and the Zero2 SPI flash dual
+read device tree change are applied. AES-CTR, AES-CTS, CBC-MAC and HMAC support was dropped again: the engine
+is slower than the CPU for these, and the CPU drivers keep priority anyway; it stays in the build and passes
+the kernel self-tests. The rest is not sent yet. The UART series is posted by its author.
 
 ## Work in progress and pending
 
@@ -193,8 +199,9 @@ GPU
 - OpenGL ES 3.2 (geometry and tessellation shaders): in progress. On the board the conformance subsets show no
   regressions and no out-of-memory kills; one tessellation test still runs over the 30 s time limit. The build
   exposes OpenGL ES 3.1.
-- OpenCL 2.0 features (shared virtual memory, generic address space, pipes, device-side enqueue): implemented in a
-  fork branch and passed on the board; not in the build yet. The kernel part is already in the build.
+- OpenCL 2.0 features (shared virtual memory, generic address space, pipes, device-side enqueue): in the patch
+  set now and passed the board checks on the fork build (18 of 18, 2026-12-04); the rebuilt packages still need
+  their proof in the next image build. The kernel part is in the build.
 - Vulkan 1.3: the full conformance run (3.2 million tests) finished on the board on a test kernel on 2026-11-14 with
   no GPU faults or hangs; 506 tests still fail, all in 5 already known groups.
 
@@ -210,15 +217,18 @@ Video
   bit-exact on the board. Two 8-bit AVS2 streams needed a kernel fix (passed on a test kernel, not in the build yet).
 - GStreamer H.264 encoder element: fixed in the build and passed on the board (I420, NV12, NV21, YV12).
 - GStreamer: a hang when starting network streams and a V4L2 caps error fixed in the build, passed on the board.
-- The hardware JPEG encoder and 1080p JPEG decoding through GStreamer needed kernel fixes; both now run on a test
-  kernel, with two output mismatches left.
-- G2D (2D graphics accelerator): the vendor's own drivers program it as we do, and the chip reports no mixer. A
-  driver for the rotation unit is written; the rerun on the board still fails 4 checks.
+- JPEG decoding: the kernel and GStreamer fixes are verified on the board (16 of 16 checks, both hardware
+  decoders, broken-still handling; 2026-12-10), and the 16-bit DQT fix is in the image branch. The hardware
+  JPEG encoder still has two output mismatches.
+- G2D (2D graphics accelerator): the vendor's own drivers program it as we do, and the chip reports no mixer.
+  The driver for the rotation unit passes its board checks on a test kernel (exact output, including 4:2:2
+  formats and the refusal of packed YUV; 2026-12-10); not in the image yet.
 - Protected video playback in browsers (Widevine): not started.
 
 Display
-- 10-bit, YUV 4:4:4/4:2:2/4:2:0 and HDR10/HLG HDMI output: the code is in the build and passes register and
-  capture checks on the board (rechecked 2026-11-13); testing on a real TV is in progress (see Testing).
+- 10-bit, YUV 4:4:4/4:2:2/4:2:0 and HDR10 HDMI output: the code is in the build and passes register and capture
+  checks on the board; shown on a TV before 2026-12-10 (see Testing). HLG, ALLM, Dolby Vision and 4096-wide
+  modes: NOT TESTED — no TV on the bench since 2026-12-10, only a capture card.
 - HDMI 3D (frame packing, top-and-bottom, side-by-side half): passes on the board on a test kernel (modes,
   registers and captured frames); it has not been tested with a 3D TV.
 - HDR to SDR conversion in the display engine (3D lookup table with colour matrices): the first board run found
@@ -235,15 +245,16 @@ Networking
 - Jumbo frames up to the datasheet's 16 KB (MTU 16358): on a test kernel an idle link works both ways (TCP 982
   Mbit/s, no retransmits) and receive checksum offload is correct at every MTU tested. The earlier receive stall was the PC's
   USB adapter (its driver cannot send above MTU 16354). Traffic while memory and the video engine are busy failed:
-  the memory controller gave Ethernet no priority, and 16 KB frames overflowed the receive buffer. Fixes written
-  (U-Boot and kernel), board proof pending.
+  the memory controller gave Ethernet no priority, and 16 KB frames overflowed the receive buffer. The U-Boot
+  and kernel fixes now pass on the test kernel (see Testing).
   2026-12-01, the next image's kernel: MTU 16356 and 9000 lose no frames one direction at a time (TCP 897-981
   Mbit/s, verified UDP), but with both directions at line rate at once the board's transmit runs short (19 frames
   at 16356, 2 at 9000), and at line rate even MTU 1500 loses 37-41 received frames because the board never sends
   pause frames. With the fixes on the latest test kernel the board passes everything: MTU 1500 and 16 KB jumbo
   frames both directions at once with 0 frames lost on the board, pause frames sent and obeyed, address filters
   and promiscuous mode, half duplex at 100 and 10 Mbit/s, VLAN and QinQ at all frame sizes. Not tested: obeying
-  pause frames received on the wire (the PC's adapter sends none). Not in the build yet.
+  pause frames received on the wire (the PC's adapter sends none). The MTU and flow-control parts were picked
+  into the image branch after passing on the test kernel (2026-12-10).
 - Hardware checksums for frames larger than 1500 bytes: some sizes come out corrupted, so above MTU 1500 the kernel
   computes checksums in software. Not investigated yet.
 - An Ethernet receive fix (a frame spread over several buffers was split when memory allocation failed): the build
@@ -253,14 +264,11 @@ Networking
 - A mainline WiFi/Bluetooth driver for the UWE5622: long term.
 
 Kernel and system
-- Moved to the current Armbian main branch and Linux 7.3.4 on 2026-11-13; the build follows Armbian's newest `edge`
-  kernel again.
-- Crypto engine RSA (512-4096 bit), ECDH and ECDSA verification: passed on the board on a test kernel. ECDSA
-  signing and Diffie-Hellman passed on the board (the RFC 7919 groups were missing from the kernel configuration;
-  added, rerun pending). ECDH P-521: the board test found two bugs in our software P-521 code (every
-  shared secret was wrong, and small keys gave wrong results); fixed and checked on the PC, board rerun pending.
-  A kernel crypto fix so that `keyctl` signing picks an implementation that can sign: board rerun pending (the
-  earlier failures were the P-521 bug and a wrong test expectation).
+- Moved to the current Armbian main branch and Linux 7.3.7 (test kernels, 2026-12-10); the build follows
+  Armbian's newest `edge` kernel again.
+- Crypto engine RSA and ECC (ECDH, ECDSA sign and verify, P-192 to P-521): passed on the board on 2026-12-10 —
+  signatures byte-identical to OpenSSL, computed on the engine; the set is in the image branch. The upstream
+  P-521 scalar multiplication fixes are applied (see above).
 - U-Boot keeps its environment in the SPI flash also when booting from the SD card, so `saveenv` works there:
   passed on the board. In the build for the next image, with `fw_printenv`/`fw_setenv` for Linux (not yet tested).
 - Secure boot, OP-TEE and a firmware TPM without burning eFuses, shared with the Orange Pi 5 work: first round
@@ -270,8 +278,10 @@ Kernel and system
   signal or a second device.
 - Out-of-memory handling on 1 GB: a process that runs out of memory can stall the board until the hardware watchdog
   resets it. One cause found on 2026-11-23: 10-bit 4K video decoding kept 590 MB of buffers. Playback to the
-  screen now uses the decoder's compressed frames (240 MB, see Testing). Programs that need uncompressed 10-bit
-  frames still use the large buffers, and the general fix is not started.
+  screen now uses the decoder's compressed frames (240 MB, see Testing). The image also sets the multi-generational
+  LRU's minimum TTL so the OOM killer runs instead of thrashing (board-verified: under ffmpeg load the control
+  reset the board, with the setting ffmpeg was killed and the board stayed up). Programs that need uncompressed
+  10-bit frames still use the large buffers.
 - Megastress test: every engine of the chip loaded at the same time (several video decodes and the encoder, GPU,
   display, CPUs, memory, Ethernet, WiFi, USB camera, SD card, SPI flash, audio, crypto), each load checking its
   own output. Being written; the first combined-load runs ran out of memory, so the loads get a memory budget.
@@ -302,6 +312,9 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   booted.
 - The previous image (2026-11-09) passed the full image check: boot and device checks, GLES, Vulkan, OpenCL,
   hardware decoding, JPEG.
+- The kernel of the 2026-12-05 image build passed the Ethernet checks on the board (2026-12-06, 22 feature
+  rows); the full three-variant image check has not run yet, and the many fixes picked into the image branch
+  since (Ethernet, crypto engine, panfrost, JPEG) have no image build yet.
 - Verified on the board over the course of the project: boot from SD card and from the SPI flash, network boot,
   CPU frequency scaling, thermal, CPU idle, suspend, Gigabit Ethernet at MTU 1500 one direction at a time (also 100 and 10 Mbit/s), WiFi client and
   access point on both bands, Bluetooth classic pairing and data transfer, the crypto engine and the random number
@@ -315,7 +328,8 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   change. Game picture mode blanking on this TV is fixed on a test kernel (not in the build yet). Open: a few odd
   modes shown stretched.
   HDMI audio: 161 of 162 cases pass (LPCM up to 8 channels, compressed passthrough); one 8-channel case is
-  being rechecked.
+  being rechecked. Multichannel audio formats are NOT TESTED on the current bench (the capture card takes
+  2-channel LPCM only).
 - Video playback through GStreamer on the TV: with two kmssink fixes the picture is right in all 7 cases;
   1080p H.264 and VP9 play at full rate, 4K HEVC is far too slow (being fixed) and 1080p60 MJPEG drops a few frames.
   10-bit 4K VP9 now goes to the screen as the decoder's compressed (AFBC) frames: 4K60 at full rate with no
@@ -338,6 +352,10 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   compressed (AFBC) format for H.264 too (new, exact against the uncompressed output) cuts the time under a 4K
   screen from 44.7 to 37.8 ms per H.264 4K picture and from 21-25 to 11-16 ms for H.265 and VP9: still too slow for
   H.264 4K30 and H.265 4K60. Not in the image yet; playback on the TV not tested yet.
+- 2026-12-01, mpv on the TV (camera recording the whole playback, installed packages): 4K rows dropped 0 by
+  the player's count in every row; the camera first flagged flashes, which on re-judging the clips were the
+  TV's fade-in after mode sets (false flags): 7 pass, 3 unsure, 0 fail. 1080p60 in mpv: 100 of 100 rows
+  dropped 0 by the player's count.
 - 2026-11-29/30, the packages in this commit on the board with HDMI at 4K but no camera (frame counts from the
   players, not yet checked on the TV): mpv (overlay and GPU output) plays every 4K 24-60 fps test clip with 0
   dropped frames, the 4K60 HEVC film in its overlay output still drops 1 frame now and then (fix being tested).
@@ -352,7 +370,14 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   longer waits on page faults but still drops frames (87 in one 4K HEVC run): SD reads wait 7-16 s behind the
   queued writes. Cause found (reads queue behind every write with the "none" I/O scheduler); a scheduler fix
   is being tested.
-- HDMI CEC: the test bench switches the TV on and to the board's input with it.
+- 2026-12-10, mpv with the current packages: all 26 in-scope 4K rows (24-60 fps: H.264, H.265 Main and
+  Main10, VP9 profile 0 and 2, MPEG-4, MJPEG) dropped 0 frames in overlay and GPU output, by the players'
+  counts; there is no picture check (the capture card's still grab returned corrupted frames). GStreamer 4K60
+  rows also dropped 0 in the 2026-12-06 and 2026-12-08 runs. Still open: the SD write-burst fix is not proven
+  (in the later runs the control stopped stalling too), and a silent board reset in one VP9 resolution-change
+  case is being bisected on test kernels.
+- HDMI CEC: NOT TESTED on the current bench (no TV since 2026-12-10). Before that, the bench used CEC to
+  switch the TV on and to the board's input.
 - U-Boot environment in the SPI flash on SD boots: 29 of 29 board checks pass, and booting from the SPI flash
   still works.
 - The display engine behind the IOMMU: no IOMMU faults over console use, a 1080p60 mode change, 4K HEVC decoding
@@ -378,19 +403,23 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
 Not tested yet, mostly for lack of hardware on the test bench:
 composite video output, USB devices and USB boot, the 13-pin expansion board (IR receiver, line-out, two USB
 ports), header pin loopbacks (I2C, SPI, UART, PWM), Bluetooth LE connections, the desktop on a display, and
-end-to-end printing.
+end-to-end printing. Also NOT TESTED since the bench lost its TV on 2026-12-10 (a capture card is in its
+place): 4096-wide HDMI modes, ALLM, HLG, Dolby Vision, multichannel HDMI audio and HDMI CEC. And Ethernet
+above MTU 9216: the test host's adapter stops there now; the board side was run up to MTU 16356 on the
+previous adapter.
 
 ## Upstream status
 
-As of 2026-11-26.
+As of 2026-12-11.
 
 - Linux kernel, applied: the H616 EMAC 25 MHz and S/PDIF clock fixes, the H616 PLL gate fix, crypto AES-XTS,
-  SPI dual read, the Zero2 SPI NOR dual read device tree change, and an stmmac receive fix.
+  the P-521 scalar multiplication fixes, SPI dual read, the Zero2 SPI NOR dual read device tree change, an
+  stmmac receive fix, the dwmac-sun8i fix that drops received MAC control frames and the dwmac-sun8i MDIO mux
+  use-after-free fix (both net-next, 2026-12-07).
 - Linux kernel, sent and waiting: Zero2 device tree fixes and GPU frequency scaling (v3), Ethernet jumbo frames
-  (v2), the dwmac-sun8i MTU limit (v2; v3 being reworked after review), the dwmac-sun8i pause frame fix, an
+  (v2), the dwmac-sun8i MTU limit (v2; v3 being reworked after review), an
   Ethernet driver error-path fix (v4; v5 being reworked after review), panfrost long-running jobs (v4), a panfrost
-  MMU interrupt mask fix (reviewed), a P-521 elliptic curve fix (tested by a reviewer; v2 being prepared), I2C
-  EEPROM-target autoload, cedrus VP8 fix, nine generic cedrus fixes, a vt screen buffer allocation fix, MPEG-1
+  MMU interrupt mask fix (reviewed), I2C EEPROM-target autoload, cedrus VP8 fix, nine generic cedrus fixes, a vt screen buffer allocation fix, MPEG-1
   decoding for cedrus (v2, with a v4l-utils companion; v3 being reworked after review). On hold at a maintainer's
   request until the H616 display driver is merged: an IOMMU fault-report fix.
 - TF-A: H616 CPU idle and suspend, Gerrit changes 56325 and 56326, in review; watchdog restart on reset,
@@ -398,12 +427,13 @@ As of 2026-11-26.
 - U-Boot: power controller access over RSB in the SPL and MBUS priority for the MAHB port, waiting for review; the
   memory training retry is parked while the warm reset cause (see Testing) is fixed instead.
 - FFmpeg: MPEG-4 software decoder and encoder fixes in pull requests 25898, 25903 and 25978; hardware decoding
-  fixes posted on pull request 20847.
+  fixes posted on pull request 20847; the MPEG-1 full-pel skipped-B fix merged (PR 26631, 2026-12-10).
 - Armbian: pull requests #11308, #11309, #11310, #11311, #11312, #11313, #11315, #11316, #11317, #11320, #11345,
-  #11352, #11369, #11376, #11377, #11378, #11390, #11422 and #11434 are merged, as is the H616 CPU hotplug fix
-  follow-up; the WiFi/Bluetooth fixes of #11318 and #11319 went in through armbian/uwe5622#31. #11314 and #11321
-  are open.
-- Driver repositories: rtl8189ES_linux#11 and #12 and armbian/uwe5622#35 to #38 are merged; xradio#33 is open.
+  #11352, #11369, #11376, #11377, #11378, #11390, #11422, #11434, #11468 and #11716 are merged, as is the H616
+  CPU hotplug fix follow-up; the WiFi/Bluetooth fixes of #11318 and #11319 went in through armbian/uwe5622#31.
+  #11314 and #11321 are open.
+- Driver repositories: rtl8189ES_linux#11 and #12, the rtl8189ES pin bump in armbian/build, and
+  armbian/uwe5622#35 to #38 are merged; xradio#33 is open.
 - Mesa and GStreamer: nothing sent.
 
 ## Repository contents

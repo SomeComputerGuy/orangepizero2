@@ -1,21 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
-Date: Mon, 30 Nov 2026 22:12:52 +0000
+Date: Sat, 12 Dec 2026 09:12:52 +0000
 Subject: [PATCH 310/310] kmssink: Set the plane's YCbCr encoding and range from the
  caps
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- sys/kms/gstkmssink.c | 166 +++++++++++++++++++++++++++++++++++++++++++
+ sys/kms/gstkmssink.c | 177 +++++++++++++++++++++++++++++++++++++++++++
  sys/kms/gstkmssink.h |   9 +++
- 2 files changed, 175 insertions(+)
+ 2 files changed, 186 insertions(+)
 
 diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
-index 7a6926a..3da3de6 100644
+index 7a6926a..d88b715 100644
 --- a/sys/kms/gstkmssink.c
 +++ b/sys/kms/gstkmssink.c
-@@ -1575,6 +1575,154 @@ gst_kms_sink_update_plane_properties (GstKMSSink * self)
+@@ -1575,6 +1575,165 @@ gst_kms_sink_update_plane_properties (GstKMSSink * self)
    gst_kms_sink_update_properties (&iter, self->plane_props);
  }
  
@@ -133,6 +133,17 @@ index 7a6926a..3da3de6 100644
 +        break;
 +    }
 +
++    if (j == prop->count_enums && i == 0 &&
++        cinfo->matrix == GST_VIDEO_COLOR_MATRIX_BT2020) {
++      for (j = 0; j < prop->count_enums; j++) {
++        if (!strcmp (prop->enums[j].name, "ITU-R BT.709 YCbCr"))
++          break;
++      }
++      if (j < prop->count_enums)
++        GST_INFO_OBJECT (self, "plane %d has no BT.2020 value, using BT.709",
++            self->plane_id);
++    }
++
 +    if (j < prop->count_enums) {
 +      self->color_prop_ids[i] = prop->prop_id;
 +      self->color_values[i] = prop->enums[j].value;
@@ -170,7 +181,7 @@ index 7a6926a..3da3de6 100644
  static gboolean
  get_plane_zpos (gint fd, guint32 plane_id, guint32 * prop_id, guint64 * value,
      gboolean * is_mutable, guint64 * max)
-@@ -1706,6 +1854,7 @@ gst_kms_sink_setup_plane (GstKMSSink * self)
+@@ -1706,6 +1865,7 @@ gst_kms_sink_setup_plane (GstKMSSink * self)
        self->setplane_is_sync ? "✓" : "✗");
  
    gst_kms_sink_restore_plane_zpos (self);
@@ -178,7 +189,7 @@ index 7a6926a..3da3de6 100644
    gst_kms_sink_raise_plane (self);
  }
  
-@@ -2021,6 +2170,7 @@ gst_kms_sink_stop (GstBaseSink * bsink)
+@@ -2021,6 +2181,7 @@ gst_kms_sink_stop (GstBaseSink * bsink)
    g_clear_pointer (&self->tmp_kmsmem, gst_memory_unref);
  
    gst_kms_sink_restore_plane_zpos (self);
@@ -186,7 +197,7 @@ index 7a6926a..3da3de6 100644
  
    if (self->fd >= 0) {
      if (self->is_internal_fd)
-@@ -2265,6 +2415,8 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+@@ -2265,6 +2426,8 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
  
    gst_kms_sink_select_plane (self, caps);
  
@@ -195,7 +206,7 @@ index 7a6926a..3da3de6 100644
    /* discard dumb buffer pool */
    if (self->pool) {
      gst_buffer_pool_set_active (self->pool, FALSE);
-@@ -2539,6 +2691,15 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
+@@ -2539,6 +2702,15 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
        goto done;
    }
  
@@ -211,7 +222,7 @@ index 7a6926a..3da3de6 100644
    self->flip_pending = TRUE;
    ret = drmModeAtomicCommit (self->fd, req,
        DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, &self->flip_pending);
-@@ -2548,6 +2709,8 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
+@@ -2548,6 +2720,8 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
          &self->flip_pending);
    if (ret)
      self->flip_pending = FALSE;
@@ -220,7 +231,7 @@ index 7a6926a..3da3de6 100644
  
  done:
    drmModeAtomicFree (req);
-@@ -2918,6 +3081,8 @@ retry_set_plane:
+@@ -2918,6 +3092,8 @@ retry_set_plane:
        "drmModeSetPlane at (%i,%i) %ix%i sourcing at (%i,%i) %ix%i",
        result.x, result.y, result.w, result.h, src.x, src.y, src.w, src.h);
  
@@ -229,7 +240,7 @@ index 7a6926a..3da3de6 100644
    ret = drmModeSetPlane (self->fd, self->plane_id, self->crtc_id, fb_id, 0,
        result.x, result.y, result.w, result.h,
        /* source/cropping coordinates are given in Q16 */
-@@ -3235,6 +3400,7 @@ gst_kms_sink_init (GstKMSSink * sink)
+@@ -3235,6 +3411,7 @@ gst_kms_sink_init (GstKMSSink * sink)
    sink->conn_id = -1;
    sink->plane_id = -1;
    sink->raised_plane_id = -1;

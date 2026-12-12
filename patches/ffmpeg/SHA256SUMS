@@ -34,7 +34,7 @@ b46cde8bddcdf2db824dbcc706883b4665372dfc904a84896816f3d49f7160f4  0307-avcodec-a
 afcc610ee31ca978e5f35205410d654ebba4cdc59ffdd984ec10c9f8088b5ff4  0311-fate-source-list-the-local-V4L2-stateless-uAPI-heade.patch
 09a248f559729ae63f49f0af35d55670160d3efc6a922805d16b65428e272f17  0312-avutil-hwcontext_v4l2request-define-the-AFBC_16X16_S.patch
 251cdec797b0d461449726d9024abf2bb08c451e19e41d2ace92c487737b9d9c  0313-avcodec-avs2dec-return-a-picture-only-after-the-next.patch
-65b02726ff893a1285e2cdb3f0eb2d942860c4a302301e84641f35e4bbc2ada4  0314-avcodec-mpegvideo_motion-mirror-the-16x8-block-of-fi.patch
+bcfbdeec0dbd4949d886b6861918fde838775132ee0d5cebf9ab178bdf513b57  0314-avcodec-mpegvideo_motion-mirror-the-16x8-block-of-fi.patch
 d8705ab6307c5e4c44fa263b0e5f5ca746716e975fe54eedbee7847c707905fc  0315-avcodec-v4l2_request-track-CAPTURE-buffer-indices-ab.patch
 c4bd3bcdd1502171b4d0c759a6ec05fad63d6ad41e62998257036c28153ac2f9  0316-avutil-hwcontext_v4l2request-change-the-frame-size-o.patch
 6358e3d8c2b9697acb2da4d43007543014e92c696f2aa5f1988b3e8c387cfc35  0317-avcodec-vp9-keep-the-hwaccel-across-frame-size-chang.patch
@@ -50,8 +50,8 @@ cbf5315551b9c7b85753ca7697dc95ce1648fd9378e7ac2157b63f2bc0f946a1  0327-avcodec-v
 d6b5dd27936be65c62990ea417a943c7226c374a9da49e848eee6d1af7f487d5  0328-avcodec-v4l2_request_mpeg4-pass-low_delay-to-the-dri.patch
 90448da6840bab2f10054ca6456ac1e1735a0bfc4a71cfedd1811f7706b90c2f  0329-avcodec-mpeg4video-keep-the-co-located-field-vectors.patch
 5e5266e88c6d54fc4276927a76c9f6c00c4dfa46bbde60c3d163a563fceb7775  0330-avcodec-v4l2_request_hevc-size-High-tier-coded-data-buffers-by-the-Main-tier-CPB.patch
-aae82f28237d54c5b442c9da2eea8fa84c300a2ec9191215c73892b6668a8f98  0331-avcodec-h263-do-not-overwrite-a-stored-motion-vector.patch
-d0aa6f9945ffb0d439a48645f954f9050cd2d60dc3bb5526ae647df2109eedd7  0332-avcodec-mpegvideo_motion-clip-8x8-and-4MV-chroma-ref.patch
+756bb4d857f941a5338d9ddffe7fb09e9df29dbbf1174e0104e3e4b792df5a2c  0331-avcodec-h263-do-not-overwrite-a-stored-motion-vector.patch
+72055d8f20528de0ae8dcb0c3bd944d6716dbfee59fa11fbf9de4a8b6324a769  0332-avcodec-mpegvideo_motion-clip-8x8-and-4MV-chroma-ref.patch
 455dd62010d21a4a38a6d1bb5c5a3ab204be13d14b69d1d90d254dc403420bc2  0339-avutil-hwcontext_v4l2request-download-NV15-and-NV20-.patch
 846734fc2ad9c1230fe0058e1815efce7a40d0bfca230db40a2a7cb601fd2c6e  0340-avutil-hwcontext_v4l2request-add-a-device-option-to-.patch
 cf2636cc2eb806a2da9d392294ae36235647bd974cc0888fd484f2919cef5086  0341-avcodec-h264-set-the-hwaccel-up-again-when-frame_mbs.patch

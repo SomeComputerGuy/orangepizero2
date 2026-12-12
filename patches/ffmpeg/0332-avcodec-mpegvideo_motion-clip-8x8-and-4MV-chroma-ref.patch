@@ -1,23 +1,25 @@
-From 1f691aa5e0c82940ff64db0943a7607f4092385c Mon Sep 17 00:00:00 2001
+From 36c78bc2eb70e7ea240319b173f8df63ca398834 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
-Date: Tue, 10 Nov 2026 02:45:28 +0000
-Subject: [PATCH 332/332] avcodec/mpegvideo_motion: clip 8x8 and 4MV chroma
- references to the edge positions
+Date: Tue, 10 Nov 2026 05:03:01 +0000
+Subject: [PATCH] avcodec/mpegvideo_motion: clip 4MV references to the edge
+ positions
 
 hpel_motion(), chroma_4mv_motion() and the quarter sample 8x8 path of
-mpv_motion_internal() clip the reference position to the picture width
-and height, while the edge emulation pads from h_edge_pos and
-v_edge_pos, which are the macroblock aligned size for MPEG-4. For a
-picture height that is not a multiple of 16 (1080), the lower blocks of
-the last macroblock row lie below the picture height; a downward vector
-there was clipped to the picture height and lost its half sample
-component, so those blocks were predicted from other samples than the
-padded reference that the 16x16 path and other decoders use. The
-difference stays below the picture but reaches visible samples through
-later downward vectors, up to 16 in 1080p streams with four motion
-vectors.
+apply_8x8() clip the reference position to the picture size, while the
+16x16 paths and the edge emulation use h_edge_pos/v_edge_pos, the
+macroblock aligned size. For sizes that are not a multiple of 16, a
+vector beyond the picture lost its half sample part, and the block was
+predicted from other samples than the padded reference.
 
-Clip to the edge positions, beyond which every sample is padding.
+Clip to the edge positions. H.263 4MV and OBMC use hpel_motion() too;
+there the clip now matches their 16x16 path and edge emulation as well.
+
+ISO/IEC 14496-5 vm_dec, luma MBs with max|diff| > 4, before -> after:
+  1080p P-only FFmpeg stream (-flags +mv4 -ps 1):  25 -> 0
+  400x300 frames of mpeg4/resize_down-up.h263:    4 -> 0
+
+FATE: mpeg4-resolution-change-* (400x300 frames) and vsynth3-mpeg4-qpel
+(encoder decisions at the edge blocks of its 34x34 picture) change.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
@@ -26,7 +28,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  1 file changed, 12 insertions(+), 12 deletions(-)
 
 diff --git a/libavcodec/mpegvideo_motion.c b/libavcodec/mpegvideo_motion.c
-index 5eb93d5e90..23e828b77d 100644
+index 741927d809..2e61041bd0 100644
 --- a/libavcodec/mpegvideo_motion.c
 +++ b/libavcodec/mpegvideo_motion.c
 @@ -49,11 +49,11 @@ static inline int hpel_motion(MpegEncContext *s,
@@ -45,7 +47,7 @@ index 5eb93d5e90..23e828b77d 100644
          dxy |= (motion_y & 1) << 1;
      src += src_y * s->linesize + src_x;
  
-@@ -479,11 +479,11 @@ static void chroma_4mv_motion(MpegEncContext *s,
+@@ -462,11 +462,11 @@ static void chroma_4mv_motion(MpegEncContext *s,
  
      src_x = s->mb_x * 8 + mx;
      src_y = s->mb_y * 8 + my;
@@ -61,7 +63,7 @@ index 5eb93d5e90..23e828b77d 100644
          dxy &= ~2;
  
      offset = src_y * s->uvlinesize + src_x;
-@@ -639,11 +639,11 @@ static inline void apply_8x8(MpegEncContext *s,
+@@ -622,11 +622,11 @@ static inline void apply_8x8(MpegEncContext *s,
              src_y = mb_y * 16 + (motion_y >> 2) + (i >> 1) * 8;
  
              /* WARNING: do no forget half pels */

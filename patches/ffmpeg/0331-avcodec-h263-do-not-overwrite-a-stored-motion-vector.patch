@@ -1,21 +1,27 @@
-From 9b1e5834b93ed4230b9c71cacd443d33c7729074 Mon Sep 17 00:00:00 2001
+From 04a65071375f4293631ef610e754323e55d7d65a Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
-Date: Tue, 10 Nov 2026 02:45:28 +0000
-Subject: [PATCH 331/332] avcodec/h263: do not overwrite a stored motion vector
- at a video packet start
+Date: Tue, 10 Nov 2026 04:54:46 +0000
+Subject: [PATCH] avcodec/h263: keep the stored motion vector at a video packet
+ start
 
-When the third block of a macroblock with four motion vectors starts a
-video packet on the first line of the packet, ff_h263_pred_motion()
-cleared the left candidate by writing zero into the motion vector that
-the left macroblock (in the previous packet) stored for its last block.
-That vector is still needed: B-VOPs read it as the co-located vector of
-the direct mode, so every direct macroblock whose co-located macroblock
-was such a left neighbour was predicted from a zero vector instead of
-the decoded one, in the decoder and in the encoder's reconstruction.
-Other decoders, the Allwinner video engine among them, use the decoded
-vector.
+For the third block of a 4MV macroblock that starts a video packet (or
+GOB/slice), ff_h263_pred_motion() cleared the left candidate by zeroing
+the vector the left macroblock had stored for its last block. B-picture
+direct mode reads that vector as the co-located one (MPEG-4 B-VOPs,
+H.263 Annex O in RV20), so it predicted from zero instead, in the
+decoder and in the encoder's reconstruction.
 
 Use a zero predictor candidate instead.
+
+ISO/IEC 14496-5 vm_dec, luma MBs with max|diff| > 4, before -> after,
+1080p FFmpeg B-VOP streams (-flags +mv4 -bf 2):
+  -ps 1 -q:v 2:      48 -> 1 (the next commit fixes the last one)
+  -ps 300 -b:v 20M:  26 -> 0
+  vsynth2, vsynth_lena mpeg4-thread bitstreams: 21 -> 0, 13 -> 0
+
+FATE: vsynth*-mpeg4-thread change (bitstreams too: the encoder picks B
+modes from its reconstruction); rv20-1239 changes in two B-pictures,
+not checked against a RealVideo decoder.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>

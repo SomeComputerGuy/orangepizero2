@@ -1,7 +1,7 @@
-From 5b0dad318519710ee17464bc5a5db308871821cb Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 23:41:28 +0000
-Subject: [PATCH 15/16] player: start the timer at the second frame if it comes
+Subject: [PATCH 15/18] player: start the timer at the second frame if it comes
  late
 
 Without audio the frame timer starts when the first frame is on screen.

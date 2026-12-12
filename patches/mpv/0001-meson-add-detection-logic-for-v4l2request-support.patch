@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jonas Karlman <jonas@kwiboo.se>
 Date: Sun, 18 Aug 2024 17:42:14 -0700
-Subject: [PATCH 1/2] meson: add detection logic for v4l2request support
+Subject: [PATCH 01/18] meson: add detection logic for v4l2request support
 
 We will probably adjust this to look for a specific libavutil version after
 v4l2request support is merged upstream, but this check is fine for now.
@@ -53,3 +53,6 @@ index 52782f7..a793115 100644
  option('videotoolbox-gl', type: 'feature', value: 'auto', description: 'Videotoolbox with OpenGL')
  option('videotoolbox-pl', type: 'feature', value: 'auto', description: 'Videotoolbox with libplacebo')
  
+-- 
+2.55.0
+

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Fri, 11 Dec 2026 23:12:10 +0000
+Subject: [PATCH 18/18] vo_drm: use libswscale for the dumb-plane conversion
+
+vo_drm converts every frame to the dumb buffer format in draw_image.
+With zimg selected (the default), measured draw time on H616 is
+58 ms median per 1080p frame (343 ms at 2160p), so v4l2request-copy
+and any other software VO path drops most frames at 30/60 fps.
+libswscale's NEON YUV->RGB conversion is several times faster.
+
+Force MP_SWS_SWS for vo_drm's scaler. Same conversion, faster backend.
+
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/vo_drm.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/video/out/vo_drm.c b/video/out/vo_drm.c
+index 7a069b8..a60e01a 100644
+--- a/video/out/vo_drm.c
++++ b/video/out/vo_drm.c
+@@ -413,6 +413,9 @@ static int preinit(struct vo *vo)
+     p->sws = mp_sws_alloc(vo);
+     p->sws->log = vo->log;
+     mp_sws_enable_cmdline_opts(p->sws, vo->global);
++    // The draw path converts every frame for the dumb plane; libswscale's
++    // NEON YUV->RGB is several times faster than zimg's float graph here.
++    p->sws->force_scaler = MP_SWS_SWS;
+     return 0;
+ 
+ err:
+-- 
+2.55.0
+

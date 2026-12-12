@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 00:30:00 +0000
-Subject: [PATCH 5/5] osd: do not set up a libass renderer for an empty overlay
+Subject: [PATCH 05/18] osd: do not set up a libass renderer for an empty
+ overlay
 
 osd-overlay creates a libass renderer for every new overlay, on the
 core thread. Setting up its fonts takes 30 to 50 ms on a Cortex-A53.
@@ -83,3 +84,6 @@ index 8e79bd8..7c070a0 100644
      ass_set_frame_size(ass->render, res->w, res->h);
      ass_set_pixel_aspect(ass->render, res->display_par);
  
+-- 
+2.55.0
+

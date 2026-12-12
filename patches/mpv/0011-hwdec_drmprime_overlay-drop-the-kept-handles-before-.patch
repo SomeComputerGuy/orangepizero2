@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 09:28:09 +0000
-Subject: [PATCH 11/13] hwdec_drmprime_overlay: drop the kept handles before a
+Subject: [PATCH 11/18] hwdec_drmprime_overlay: drop the kept handles before a
  new frame pool
 
 A kept GEM handle keeps its buffer allocated after the decoder freed it.
@@ -103,3 +103,6 @@ index 07cfebb..a634f35 100644
      .overlay_drawn = overlay_drawn,
      .uninit = uninit,
  };
+-- 
+2.55.0
+

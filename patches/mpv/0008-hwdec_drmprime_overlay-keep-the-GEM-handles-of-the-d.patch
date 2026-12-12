@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 08:53:27 +0000
-Subject: [PATCH 08/13] hwdec_drmprime_overlay: keep the GEM handles of the
+Subject: [PATCH 08/18] hwdec_drmprime_overlay: keep the GEM handles of the
  decoder's buffers
 
 The GEM handles of a frame were closed when its framebuffer was
@@ -116,3 +116,6 @@ index 05a3252..32b1fc2 100644
  
      hwdec_devices_remove(hw->devs, &p->hwctx);
      av_buffer_unref(&p->hwctx.av_device_ref);
+-- 
+2.55.0
+

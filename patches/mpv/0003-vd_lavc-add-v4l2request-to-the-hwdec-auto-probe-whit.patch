@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Fri, 30 Oct 2026 12:00:00 +0000
-Subject: [PATCH 3/3] vd_lavc: add v4l2request to the hwdec auto-probe whitelist
+Subject: [PATCH 03/18] vd_lavc: add v4l2request to the hwdec auto-probe
+ whitelist
 
 The v4l2request hwdecs (V4L2 stateless decoders through FFmpeg's V4L2
 Request API hwaccels) are not in hwdec_autoprobe_info, so --hwdec=auto,
@@ -75,3 +76,6 @@ index 399e1d5..75a29aa 100644
      {"mediacodec-copy", HWDEC_FLAG_AUTO | HWDEC_FLAG_WHITELIST},
      {"videotoolbox-copy", HWDEC_FLAG_AUTO | HWDEC_FLAG_WHITELIST},
      {0}
+-- 
+2.55.0
+

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 09:02:23 +0000
-Subject: [PATCH 09/13] hwdec_drmprime_overlay: show only the drawn part of the
+Subject: [PATCH 09/18] hwdec_drmprime_overlay: show only the drawn part of the
  draw plane
 
 In overlay mode the draw plane lies above the video plane with a surface
@@ -391,3 +391,6 @@ index 1694200..7babde1 100644
          if (set_hdr)
              drm->hdr.sdr = false; // not known: set it again at the next chance
      }
+-- 
+2.55.0
+

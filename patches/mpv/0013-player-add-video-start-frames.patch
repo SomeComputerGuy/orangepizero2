@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 16:13:49 +0000
-Subject: [PATCH 13/13] player: add --video-start-frames
+Subject: [PATCH 13/18] player: add --video-start-frames
 
 Playback starts as soon as 2 frames are decoded. A hardware decoder
 that is slower for the first frames of a stream than for the rest then
@@ -88,3 +88,6 @@ index 0e1ac29..d1c36cd 100644
  
      int req = vo_get_num_req_frames(mpctx->video_out);
      return MPCLAMP(req, min, MP_ARRAY_SIZE(mpctx->next_frames) - 1);
+-- 
+2.55.0
+

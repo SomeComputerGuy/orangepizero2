@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 09:02:23 +0000
-Subject: [PATCH 10/13] hwdec: load v4l2request-overlay before the GL interops
+Subject: [PATCH 10/18] hwdec: load v4l2request-overlay before the GL interops
 
 With --gpu-hwdec-interop=auto the GL interop was loaded first and took
 every v4l2request frame: linear NV12 from the decoder, composed by the
@@ -81,3 +81,6 @@ index 2d95eb8..6255e89 100644
      };
  
      vo->hwdec_devs = hwdec_devices_create();
+-- 
+2.55.0
+

@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Philip Langdale <philipl@overt.org>
 Date: Sun, 18 Aug 2024 17:43:41 -0700
-Subject: [PATCH 2/2] vo: hwdec: drmprime: add separate hwdecs for v4l2request
+Subject: [PATCH 02/18] vo: hwdec: drmprime: add separate hwdecs for
+ v4l2request
 
 With all the machinery in place, we can now add the v4l2request hwdecs with a
 different hw device type, and a different initialisation path. This applies to
@@ -431,3 +432,6 @@ index 0000000..2aa4d14
 +    .av_hwdevice_type = AV_HWDEVICE_TYPE_V4L2REQUEST,
 +    .create_dev = v4l2request_create_standalone,
 +};
+-- 
+2.55.0
+

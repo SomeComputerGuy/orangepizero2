@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 02:26:03 +0000
-Subject: [PATCH] hwdec_drmprime_overlay: put AFBC frames from v4l2request on
- the plane
+Subject: [PATCH 06/18] hwdec_drmprime_overlay: put AFBC frames from
+ v4l2request on the plane
 
 A stateless decoder may be able to write AFBC compressed frames (Cedrus
 on the Allwinner H6/H616), which cost it and the display engine much

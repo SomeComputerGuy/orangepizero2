@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 00:30:00 +0000
-Subject: [PATCH 4/5] vo_gpu/drm: do not set SDR on a connector that signals SDR
+Subject: [PATCH 04/18] vo_gpu/drm: do not set SDR on a connector that signals
+ SDR
 
 The first page flip that follows the first rendered frame sets the
 Colorspace and HDR_OUTPUT_METADATA connector properties, also when the
@@ -22,9 +23,9 @@ later SDR target with other metadata is not set again.
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/out/drm_common.c             | 44 +++++++++++++++++++++++++++++++++++---
+ video/out/drm_common.c             | 44 ++++++++++++++++++++++++++++--
  video/out/drm_common.h             |  2 ++
- video/out/opengl/context_drm_egl.c |  8 +++++--
+ video/out/opengl/context_drm_egl.c |  8 ++++--
  3 files changed, 49 insertions(+), 5 deletions(-)
 
 diff --git a/video/out/drm_common.c b/video/out/drm_common.c
@@ -147,3 +148,6 @@ index fc78f13..1694200 100644
      drm->waiting_for_flip = !ret;
  
      drmModeAtomicFree(atomic_ctx->request);
+-- 
+2.55.0
+

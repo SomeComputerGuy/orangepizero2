@@ -1,21 +1,21 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From a8e420b382ef4652d53bad0fb3ae519bb18d27d4 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
-Date: Sat, 12 Dec 2026 09:12:52 +0000
-Subject: [PATCH 310/310] kmssink: Set the plane's YCbCr encoding and range from the
+Date: Sat, 12 Dec 2026 18:26:40 +0000
+Subject: [PATCH] kmssink: Set the plane's YCbCr encoding and range from the
  caps
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- sys/kms/gstkmssink.c | 177 +++++++++++++++++++++++++++++++++++++++++++
+ sys/kms/gstkmssink.c | 186 +++++++++++++++++++++++++++++++++++++++++++
  sys/kms/gstkmssink.h |   9 +++
- 2 files changed, 186 insertions(+)
+ 2 files changed, 195 insertions(+)
 
 diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
-index 7a6926a..d88b715 100644
+index 7a6926a..d8cec6b 100644
 --- a/sys/kms/gstkmssink.c
 +++ b/sys/kms/gstkmssink.c
-@@ -1575,6 +1575,165 @@ gst_kms_sink_update_plane_properties (GstKMSSink * self)
+@@ -1575,6 +1575,174 @@ gst_kms_sink_update_plane_properties (GstKMSSink * self)
    gst_kms_sink_update_properties (&iter, self->plane_props);
  }
  
@@ -50,6 +50,21 @@ index 7a6926a..d88b715 100644
 +  return prop;
 +}
 +
++static gboolean
++find_enum_value (drmModePropertyPtr prop, const gchar * name, guint64 * value)
++{
++  guint i;
++
++  for (i = 0; i < prop->count_enums; i++) {
++    if (!strcmp (prop->enums[i].name, name)) {
++      *value = prop->enums[i].value;
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
 +static void
 +gst_kms_sink_restore_plane_colorimetry (GstKMSSink * self)
 +{
@@ -78,7 +93,6 @@ index 7a6926a..d88b715 100644
 +  const gchar *enum_names[GST_KMS_N_COLOR_PROPS];
 +  gboolean save = self->color_plane_id != self->plane_id;
 +  guint i;
-+  gint j;
 +
 +  self->color_pending = FALSE;
 +
@@ -128,25 +142,20 @@ index 7a6926a..d88b715 100644
 +      self->color_saved_values[i] = value;
 +    }
 +
-+    for (j = 0; j < prop->count_enums; j++) {
-+      if (!strcmp (prop->enums[j].name, enum_names[i]))
-+        break;
++    guint64 enum_value;
++    gboolean found;
++
++    found = find_enum_value (prop, enum_names[i], &enum_value);
++    if (!found && i == 0 && cinfo->matrix == GST_VIDEO_COLOR_MATRIX_BT2020 &&
++        find_enum_value (prop, "ITU-R BT.709 YCbCr", &enum_value)) {
++      found = TRUE;
++      GST_INFO_OBJECT (self, "plane %d has no BT.2020 value, using BT.709",
++          self->plane_id);
 +    }
 +
-+    if (j == prop->count_enums && i == 0 &&
-+        cinfo->matrix == GST_VIDEO_COLOR_MATRIX_BT2020) {
-+      for (j = 0; j < prop->count_enums; j++) {
-+        if (!strcmp (prop->enums[j].name, "ITU-R BT.709 YCbCr"))
-+          break;
-+      }
-+      if (j < prop->count_enums)
-+        GST_INFO_OBJECT (self, "plane %d has no BT.2020 value, using BT.709",
-+            self->plane_id);
-+    }
-+
-+    if (j < prop->count_enums) {
++    if (found) {
 +      self->color_prop_ids[i] = prop->prop_id;
-+      self->color_values[i] = prop->enums[j].value;
++      self->color_values[i] = enum_value;
 +      self->color_pending = TRUE;
 +    } else {
 +      GST_WARNING_OBJECT (self, "plane %d %s has no \"%s\" value",
@@ -181,7 +190,7 @@ index 7a6926a..d88b715 100644
  static gboolean
  get_plane_zpos (gint fd, guint32 plane_id, guint32 * prop_id, guint64 * value,
      gboolean * is_mutable, guint64 * max)
-@@ -1706,6 +1865,7 @@ gst_kms_sink_setup_plane (GstKMSSink * self)
+@@ -1706,6 +1874,7 @@ gst_kms_sink_setup_plane (GstKMSSink * self)
        self->setplane_is_sync ? "✓" : "✗");
  
    gst_kms_sink_restore_plane_zpos (self);
@@ -189,7 +198,7 @@ index 7a6926a..d88b715 100644
    gst_kms_sink_raise_plane (self);
  }
  
-@@ -2021,6 +2181,7 @@ gst_kms_sink_stop (GstBaseSink * bsink)
+@@ -2021,6 +2190,7 @@ gst_kms_sink_stop (GstBaseSink * bsink)
    g_clear_pointer (&self->tmp_kmsmem, gst_memory_unref);
  
    gst_kms_sink_restore_plane_zpos (self);
@@ -197,7 +206,7 @@ index 7a6926a..d88b715 100644
  
    if (self->fd >= 0) {
      if (self->is_internal_fd)
-@@ -2265,6 +2426,8 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+@@ -2265,6 +2435,8 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
  
    gst_kms_sink_select_plane (self, caps);
  
@@ -206,7 +215,7 @@ index 7a6926a..d88b715 100644
    /* discard dumb buffer pool */
    if (self->pool) {
      gst_buffer_pool_set_active (self->pool, FALSE);
-@@ -2539,6 +2702,15 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
+@@ -2539,6 +2711,15 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
        goto done;
    }
  
@@ -222,7 +231,7 @@ index 7a6926a..d88b715 100644
    self->flip_pending = TRUE;
    ret = drmModeAtomicCommit (self->fd, req,
        DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, &self->flip_pending);
-@@ -2548,6 +2720,8 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
+@@ -2548,6 +2729,8 @@ gst_kms_sink_atomic_commit (GstKMSSink * self, guint32 fb_id,
          &self->flip_pending);
    if (ret)
      self->flip_pending = FALSE;
@@ -231,7 +240,7 @@ index 7a6926a..d88b715 100644
  
  done:
    drmModeAtomicFree (req);
-@@ -2918,6 +3092,8 @@ retry_set_plane:
+@@ -2918,6 +3101,8 @@ retry_set_plane:
        "drmModeSetPlane at (%i,%i) %ix%i sourcing at (%i,%i) %ix%i",
        result.x, result.y, result.w, result.h, src.x, src.y, src.w, src.h);
  
@@ -240,7 +249,7 @@ index 7a6926a..d88b715 100644
    ret = drmModeSetPlane (self->fd, self->plane_id, self->crtc_id, fb_id, 0,
        result.x, result.y, result.w, result.h,
        /* source/cropping coordinates are given in Q16 */
-@@ -3235,6 +3411,7 @@ gst_kms_sink_init (GstKMSSink * sink)
+@@ -3235,6 +3420,7 @@ gst_kms_sink_init (GstKMSSink * sink)
    sink->conn_id = -1;
    sink->plane_id = -1;
    sink->raised_plane_id = -1;

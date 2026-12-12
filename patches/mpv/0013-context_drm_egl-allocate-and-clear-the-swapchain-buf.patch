@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e67a9d2b7227710e35dd0ca6fade03e873214c85 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 12:57:56 +0000
-Subject: [PATCH 12/18] context_drm_egl: allocate and clear the swapchain
+Subject: [PATCH 13/18] context_drm_egl: allocate and clear the swapchain
  buffers at init
 
 Mesa allocates the buffers of the GBM surface at their first use. At
@@ -22,10 +22,10 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  1 file changed, 19 insertions(+)
 
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index 7babde1..bdc1ad5 100644
+index 957ef90..03c64ee 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
-@@ -635,6 +635,25 @@ static bool drm_egl_init(struct ra_ctx *ctx)
+@@ -640,6 +640,25 @@ static bool drm_egl_init(struct ra_ctx *ctx)
          goto err;
      }
  

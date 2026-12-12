@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 3bfbaf6642cd80bac5f3c967d4ac4d6d54c94f3b Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 02:26:03 +0000
 Subject: [PATCH 06/18] hwdec_drmprime_overlay: put AFBC frames from

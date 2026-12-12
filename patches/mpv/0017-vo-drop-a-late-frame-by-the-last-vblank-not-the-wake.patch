@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From eb4e7730297443a8e290c48b2b024423fb4ebfb2 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 23:41:28 +0000
-Subject: [PATCH 16/18] vo: drop a late frame by the last vblank, not the
+Subject: [PATCH 17/18] vo: drop a late frame by the last vblank, not the
  wakeup
 
 Without display sync a frame is dropped when its end time is before the

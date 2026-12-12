@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 93187e18fa45dca839b2ed6cb696045d1d5ce6f3 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 16:13:49 +0000
-Subject: [PATCH 13/18] player: add --video-start-frames
+Subject: [PATCH 14/18] player: add --video-start-frames
 
 Playback starts as soon as 2 frames are decoded. A hardware decoder
 that is slower for the first frames of a stream than for the rest then

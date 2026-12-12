@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ffd338167a84c082eaef8e860871b84fcdb95b19 Mon Sep 17 00:00:00 2001
 From: Jonas Karlman <jonas@kwiboo.se>
 Date: Sun, 18 Aug 2024 17:42:14 -0700
 Subject: [PATCH 01/18] meson: add detection logic for v4l2request support

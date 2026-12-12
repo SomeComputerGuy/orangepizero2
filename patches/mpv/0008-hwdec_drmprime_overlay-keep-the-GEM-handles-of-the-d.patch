@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ec02654eb86f15806f63e5c401b3a469b5019b19 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 08:53:27 +0000
 Subject: [PATCH 08/18] hwdec_drmprime_overlay: keep the GEM handles of the

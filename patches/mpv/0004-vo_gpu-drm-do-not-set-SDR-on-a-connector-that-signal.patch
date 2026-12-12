@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 588f0977153faaf4090a4f5196066fe05321d513 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 00:30:00 +0000
 Subject: [PATCH 04/18] vo_gpu/drm: do not set SDR on a connector that signals

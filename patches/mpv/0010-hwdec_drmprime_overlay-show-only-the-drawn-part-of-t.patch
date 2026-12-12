@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From f0d4b5a3e664d1faf06da77ac97eac1842dd115d Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
-Date: Sun, 29 Nov 2026 09:02:23 +0000
-Subject: [PATCH 09/18] hwdec_drmprime_overlay: show only the drawn part of the
+Date: Sat, 12 Dec 2026 18:25:51 +0000
+Subject: [PATCH 10/18] hwdec_drmprime_overlay: show only the drawn part of the
  draw plane
 
 In overlay mode the draw plane lies above the video plane with a surface
@@ -19,31 +19,35 @@ The hwdec only writes the rect into the shared request. If the commit
 is refused with a partial rect, queue_flip retries the flip with the
 whole plane; on EINVAL it also stops trying partial rects.
 
+With no OSD the plane is hidden instead (FB_ID=0/CRTC_ID=0 in queue_flip(), which owns the FB_ID of the request), and the draw plane state is cleared when queue_flip consumes the request.
+
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/out/drm_atomic.h                   |   7 ++
+ video/out/drm_atomic.h                   |   9 ++
  video/out/gpu/hwdec.h                    |   4 +
- video/out/gpu/osd.c                      |  25 +++++
+ video/out/gpu/osd.c                      |  25 ++++
  video/out/gpu/osd.h                      |   1 +
  video/out/gpu/video.c                    |  16 +++
- video/out/hwdec/hwdec_drmprime_overlay.c | 136 +++++++++++++++++++++++
- video/out/opengl/context_drm_egl.c       |  30 ++++-
- 7 files changed, 218 insertions(+), 1 deletion(-)
+ video/out/hwdec/hwdec_drmprime_overlay.c | 149 +++++++++++++++++++++++
+ video/out/opengl/context_drm_egl.c       |  37 +++++-
+ 7 files changed, 239 insertions(+), 2 deletions(-)
 
 diff --git a/video/out/drm_atomic.h b/video/out/drm_atomic.h
-index 499aa33..8704f28 100644
+index 499aa33..5c5d39f 100644
 --- a/video/out/drm_atomic.h
 +++ b/video/out/drm_atomic.h
-@@ -76,6 +76,13 @@ struct drm_atomic_context {
+@@ -76,6 +76,15 @@ struct drm_atomic_context {
  
      drmModeAtomicReq *request;
  
 +    // The draw plane rect the hwdec overlay put on the current request, for
 +    // queue_flip(): a refused commit with a partial rect is retried with the
-+    // whole plane, and a definitive refusal disables partial rects.
++    // whole plane, a definitive refusal disables partial rects, and an empty
++    // draw hides the plane (FB_ID=0/CRTC_ID=0 in queue_flip()).
 +    bool draw_plane_partial;
 +    bool draw_plane_partial_disabled;
++    bool draw_plane_hidden;
 +    int draw_plane_partial_crtc[4]; // x, y, w, h, for logging a refusal
 +
      struct drm_atomic_state old_state;
@@ -168,7 +172,7 @@ index c0a1be8..41ad619 100644
      res = mp_image_alloc(mpfmt, params.w, params.h);
      if (!res)
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 32b1fc2..07cfebb 100644
+index 32b1fc2..15f3866 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -31,11 +31,13 @@
@@ -185,7 +189,7 @@ index 32b1fc2..07cfebb 100644
  #include "video/mp_image.h"
  
  extern const struct m_sub_options drm_conf;
-@@ -66,8 +68,138 @@ struct priv {
+@@ -66,8 +68,151 @@ struct priv {
      uint32_t kept_handles[MAX_KEPT_HANDLES];
      int num_kept_handles;
      void *kept_pool; // the pool's AVHWFramesContext, as an identity only
@@ -231,6 +235,18 @@ index 32b1fc2..07cfebb 100644
 +        ra_get_native_resource(hw->ra_ctx->ra, "drm_draw_surface_size");
 +    struct drm_atomic_context *vo_ctx = get_vo_atomic_ctx(hw);
 +    struct mp_rect full = {0, 0, size->width, size->height};
++
++    if (mp_rect_w(rc) <= 0 || mp_rect_h(rc) <= 0) {
++        // Nothing drawn: hide the draw plane. queue_flip() writes FB_ID=0
++        // and CRTC_ID=0 for a hidden plane; a zero-size rect with an FB
++        // attached is refused by some drivers.
++        if (vo_ctx) {
++            vo_ctx->draw_plane_hidden = true;
++            vo_ctx->draw_plane_partial = false;
++        }
++        return;
++    }
++
 +    int x0 = rc.x0 * (int64_t)p->display_w / size->width;
 +    int y0 = rc.y0 * (int64_t)p->display_h / size->height;
 +    int x1 = (rc.x1 * (int64_t)p->display_w + size->width - 1) / size->width;
@@ -246,6 +262,7 @@ index 32b1fc2..07cfebb 100644
 +    drm_object_set_property(request, plane, "CRTC_H", y1 - y0);
 +
 +    if (vo_ctx) {
++        vo_ctx->draw_plane_hidden = false;
 +        vo_ctx->draw_plane_partial = !mp_rect_equals(&rc, &full);
 +        vo_ctx->draw_plane_partial_crtc[0] = x0;
 +        vo_ctx->draw_plane_partial_crtc[1] = y0;
@@ -324,7 +341,7 @@ index 32b1fc2..07cfebb 100644
  static void drop_kept_handles(struct priv *p, int num)
  {
      for (int n = 0; n < num; n++) {
-@@ -281,6 +413,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -281,6 +426,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
      }
  
      set_current_frame(hw, &next_frame);
@@ -333,7 +350,7 @@ index 32b1fc2..07cfebb 100644
      return 0;
  
   fail:
-@@ -486,6 +620,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
+@@ -486,6 +633,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
      .device_type = AV_HWDEVICE_TYPE_DRM,
      .init = init_drmprime,
      .overlay_frame = overlay_frame,
@@ -341,7 +358,7 @@ index 32b1fc2..07cfebb 100644
      .uninit = uninit,
  };
  
-@@ -497,6 +632,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
+@@ -497,6 +645,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
      .device_type = AV_HWDEVICE_TYPE_V4L2REQUEST,
      .init = init_v4l2request,
      .overlay_frame = overlay_frame,
@@ -350,10 +367,23 @@ index 32b1fc2..07cfebb 100644
  };
  #endif
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index 1694200..7babde1 100644
+index fa29a05..957ef90 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
-@@ -327,8 +327,36 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+@@ -317,8 +317,10 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+ 
+     struct drm_atomic_context *atomic_ctx = drm->atomic_context;
+     int flags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
+-    drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "FB_ID", drm->fb->id);
+-    drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_ID", atomic_ctx->crtc->id);
++    drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "FB_ID",
++                            atomic_ctx->draw_plane_hidden ? 0 : drm->fb->id);
++    drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_ID",
++                            atomic_ctx->draw_plane_hidden ? 0 : atomic_ctx->crtc->id);
+     drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "ZPOS", 1);
+ 
+     bool set_hdr = vo_drm_set_hdr_metadata(ctx->vo, false);
+@@ -327,6 +329,34 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
  
      int ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, flags, drm);
  
@@ -386,11 +416,18 @@ index 1694200..7babde1 100644
 +    }
 +
      if (ret) {
--        MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(ret));
-+        MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(errno));
+         MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(errno));
          if (set_hdr)
-             drm->hdr.sdr = false; // not known: set it again at the next chance
-     }
+@@ -336,6 +366,9 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+ 
+     drmModeAtomicFree(atomic_ctx->request);
+     atomic_ctx->request = drmModeAtomicAlloc();
++    // The request is consumed: the next one starts with no draw plane state.
++    atomic_ctx->draw_plane_partial = false;
++    atomic_ctx->draw_plane_hidden = false;
+ }
+ 
+ static void enqueue_bo(struct ra_ctx *ctx, struct gbm_bo *bo)
 -- 
 2.55.0
 

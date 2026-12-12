@@ -1,0 +1,30 @@
+From d3d88fc39d92fcac55107b25074969a272978d10 Mon Sep 17 00:00:00 2001
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sat, 12 Dec 2026 18:25:24 +0000
+Subject: [PATCH 09/18] context_drm_egl: log errno for a failed atomic commit,
+ not the return value
+
+drmModeAtomicCommit returns -errno, so mp_strerror(ret) printed the wrong string. Use errno.
+
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+---
+ video/out/opengl/context_drm_egl.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
+index 1694200..fa29a05 100644
+--- a/video/out/opengl/context_drm_egl.c
++++ b/video/out/opengl/context_drm_egl.c
+@@ -328,7 +328,7 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+     int ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, flags, drm);
+ 
+     if (ret) {
+-        MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(ret));
++        MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(errno));
+         if (set_hdr)
+             drm->hdr.sdr = false; // not known: set it again at the next chance
+     }
+-- 
+2.55.0
+

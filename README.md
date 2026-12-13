@@ -399,6 +399,12 @@ All testing is done on one board, driven over serial, Ethernet and a switched po
   hotplug cycles in 5 minutes; the H618 rev 2 path itself cannot be run here.
 - CPU hotplug with the deep idle state: 5000 of 5000 cycles with the fixed TF-A (the old code reset the board in 3
   of 3 runs), 12 of 12 clean first core start-ups, 50 of 50 suspend cycles.
+- 2026-12-12/13 on test kernels: MPEG-1 hardware decoding matches the reference decoder bit for bit (129 of
+  129 frames, D-pictures exact) with no MPEG-2 regression and GStreamer decoding all 7 streams; the rotate
+  (G2D) driver survives unbind and rebind while a program is streaming, with no memory errors or leaks under
+  the kernel's memory checkers; the panfrost GPU MMU interrupt fixes boot and pass on their own branch.
+  GLES 3.2 tessellation: one conformance case is left, which takes 45.7 s against the test's 30 s limit;
+  Arm's own driver is slower on the same work, so the time is set by the GPU.
 
 Not tested yet, mostly for lack of hardware on the test bench:
 composite video output, USB devices and USB boot, the 13-pin expansion board (IR receiver, line-out, two USB

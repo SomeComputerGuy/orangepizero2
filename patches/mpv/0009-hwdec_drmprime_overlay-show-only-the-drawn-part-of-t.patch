@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 09:02:23 +0000
-Subject: [PATCH 09/13] hwdec_drmprime_overlay: show only the drawn part of the
- draw plane
+Subject: [PATCH 09/13] hwdec_drmprime_overlay: show only the drawn part of the draw
+ plane
 
 In overlay mode the draw plane lies above the video plane with a surface
 as large as the screen. It is empty most of the time, yet the display
@@ -18,7 +18,7 @@ known (a background colour, a 3D mode, a render error).
 The hwdec only writes the rect into the shared request. If the commit
 is refused with a partial rect, queue_flip retries the flip with the
 whole plane; on EINVAL it also stops trying partial rects. An empty
-rect disables the plane (FB_ID=0) for that flip instead.
+rect disables the plane (FB_ID=0 and CRTC_ID=0) for that flip instead.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
@@ -29,8 +29,8 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  video/out/gpu/osd.h                      |   1 +
  video/out/gpu/video.c                    |  15 +++
  video/out/hwdec/hwdec_drmprime_overlay.c | 129 +++++++++++++++++++++++
- video/out/opengl/context_drm_egl.c       |  38 ++++++-
- 7 files changed, 215 insertions(+), 1 deletion(-)
+ video/out/opengl/context_drm_egl.c       |  39 +++++++
+ 7 files changed, 217 insertions(+)
 
 diff --git a/video/out/drm_atomic.h b/video/out/drm_atomic.h
 index 499aa33..f2dc04b 100644
@@ -340,18 +340,20 @@ index 32b1fc2..73fb3e1 100644
  };
  #endif
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index 1694200..5bed13b 100644
+index 1694200..5dbc89e 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
-@@ -325,10 +325,46 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+@@ -325,8 +325,47 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
      if (set_hdr)
          flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
  
 +    bool partial = atomic_ctx->draw_plane_partial;
 +    bool empty = partial && (!atomic_ctx->draw_plane_partial_crtc[2] ||
 +                             !atomic_ctx->draw_plane_partial_crtc[3]);
-+    if (empty)
++    if (empty) {
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "FB_ID", 0);
++        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_ID", 0);
++    }
 +
      int ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, flags, drm);
  
@@ -359,6 +361,7 @@ index 1694200..5bed13b 100644
 +        int err = errno;
 +        if (empty) {
 +            drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "FB_ID", drm->fb->id);
++            drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_ID", atomic_ctx->crtc->id);
 +        } else {
 +            MP_WARN(ctx->vo, "Commit with a partial draw plane rect (%d,%d %dx%d) failed (%d: %s), retrying with the whole plane.\n",
 +                    atomic_ctx->draw_plane_partial_crtc[0],
@@ -378,7 +381,7 @@ index 1694200..5bed13b 100644
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_H", drm->mode.mode.vdisplay);
 +        ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, flags, drm);
 +        if (ret)
-+            MP_WARN(ctx->vo, "Retry with the whole draw plane failed too: %s\n", mp_strerror(errno));
++            MP_WARN(ctx->vo, "Retry with the whole draw plane failed too: %s\n", mp_strerror(-ret));
 +    }
 +
 +    atomic_ctx->draw_plane_partial = false;
@@ -386,8 +389,8 @@ index 1694200..5bed13b 100644
 +           sizeof(atomic_ctx->draw_plane_partial_crtc));
 +
      if (ret) {
--        MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(ret));
-+        MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(errno));
+         MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(ret));
          if (set_hdr)
-             drm->hdr.sdr = false; // not known: set it again at the next chance
-     }
+-- 
+2.55.0
+

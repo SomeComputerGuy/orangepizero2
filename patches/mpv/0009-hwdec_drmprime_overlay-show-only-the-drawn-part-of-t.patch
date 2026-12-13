@@ -17,31 +17,29 @@ known (a background colour, a 3D mode, a render error).
 
 The hwdec only writes the rect into the shared request. If the commit
 is refused with a partial rect, queue_flip retries the flip with the
-whole plane; on EINVAL it also stops trying partial rects.
+whole plane; on EINVAL it also stops trying partial rects. An empty
+rect disables the plane (FB_ID=0) for that flip instead.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/out/drm_atomic.h                   |   7 ++
+ video/out/drm_atomic.h                   |   4 +
  video/out/gpu/hwdec.h                    |   4 +
  video/out/gpu/osd.c                      |  25 +++++
  video/out/gpu/osd.h                      |   1 +
- video/out/gpu/video.c                    |  16 +++
- video/out/hwdec/hwdec_drmprime_overlay.c | 136 +++++++++++++++++++++++
- video/out/opengl/context_drm_egl.c       |  30 ++++-
- 7 files changed, 218 insertions(+), 1 deletion(-)
+ video/out/gpu/video.c                    |  15 +++
+ video/out/hwdec/hwdec_drmprime_overlay.c | 129 +++++++++++++++++++++++
+ video/out/opengl/context_drm_egl.c       |  38 ++++++-
+ 7 files changed, 215 insertions(+), 1 deletion(-)
 
 diff --git a/video/out/drm_atomic.h b/video/out/drm_atomic.h
-index 499aa33..8704f28 100644
+index 499aa33..f2dc04b 100644
 --- a/video/out/drm_atomic.h
 +++ b/video/out/drm_atomic.h
-@@ -76,6 +76,13 @@ struct drm_atomic_context {
+@@ -76,6 +76,10 @@ struct drm_atomic_context {
  
      drmModeAtomicReq *request;
  
-+    // The draw plane rect the hwdec overlay put on the current request, for
-+    // queue_flip(): a refused commit with a partial rect is retried with the
-+    // whole plane, and a definitive refusal disables partial rects.
 +    bool draw_plane_partial;
 +    bool draw_plane_partial_disabled;
 +    int draw_plane_partial_crtc[4]; // x, y, w, h, for logging a refusal
@@ -112,7 +110,7 @@ index 1b05e25..8cca0a9 100644
  
  #endif
 diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
-index c0a1be8..41ad619 100644
+index c0a1be8..ae7d1ae 100644
 --- a/video/out/gpu/video.c
 +++ b/video/out/gpu/video.c
 @@ -271,6 +271,7 @@ struct gl_video {
@@ -123,18 +121,17 @@ index c0a1be8..41ad619 100644
      bool hwdec_active;
  
      bool dsi_warned;
-@@ -3515,6 +3516,10 @@ done:
+@@ -3515,6 +3516,9 @@ done:
  
      debug_check_gl(p, "after video rendering");
  
-+    // Overlay mode: the OSD is all there is on the target, on black
 +    struct mp_rect drawn = {0};
 +    bool drawn_known = p->hwdec_overlay && !(c.r | c.g | c.b);
 +
      if (p->osd && (flags & (RENDER_FRAME_SUBS | RENDER_FRAME_OSD))) {
          // If we haven't actually drawn anything so far, then we technically
          // need to consider this the start of a new pass. Let's call it a
-@@ -3530,6 +3535,7 @@ done:
+@@ -3530,6 +3534,7 @@ done:
  
          pass_draw_osd(p, osd_flags, flags, p->osd_pts, p->osd_rect, fbo, true);
          debug_check_gl(p, "after OSD rendering");
@@ -142,7 +139,7 @@ index c0a1be8..41ad619 100644
      }
  
      p->broken_frame |= gl_sc_error_state(p->sc);
-@@ -3538,6 +3544,14 @@ done:
+@@ -3538,6 +3543,14 @@ done:
          // error has occurred
          float color[4] = {0.0, 0.05, 0.5, 1.0};
          p->ra->fns->clear(p->ra, fbo->tex, color, &target_rc);
@@ -157,7 +154,7 @@ index c0a1be8..41ad619 100644
      }
  
      p->frames_rendered++;
-@@ -3628,7 +3642,9 @@ void gl_video_screenshot(struct gl_video *p, struct vo_frame *frame,
+@@ -3628,7 +3641,9 @@ void gl_video_screenshot(struct gl_video *p, struct vo_frame *frame,
          flags |= RENDER_FRAME_OSD;
      if (args->scaled)
          flags |= RENDER_SCREEN_COLOR;
@@ -168,7 +165,7 @@ index c0a1be8..41ad619 100644
      res = mp_image_alloc(mpfmt, params.w, params.h);
      if (!res)
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 32b1fc2..07cfebb 100644
+index 32b1fc2..73fb3e1 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -31,11 +31,13 @@
@@ -185,7 +182,7 @@ index 32b1fc2..07cfebb 100644
  #include "video/mp_image.h"
  
  extern const struct m_sub_options drm_conf;
-@@ -66,8 +68,138 @@ struct priv {
+@@ -66,8 +68,131 @@ struct priv {
      uint32_t kept_handles[MAX_KEPT_HANDLES];
      int num_kept_handles;
      void *kept_pool; // the pool's AVHWFramesContext, as an identity only
@@ -273,9 +270,7 @@ index 32b1fc2..07cfebb 100644
 +
 +    struct drm_atomic_context *vo_ctx = get_vo_atomic_ctx(hw);
 +    if (vo_ctx && vo_ctx->draw_plane_partial_disabled) {
-+        // A commit with a partial rect was refused for good: show the plane
-+        // whole instead. Sent with every frame while set: a flip that fails
-+        // loses its request.
++        // Sent every frame while set: a failed flip loses its request.
 +        if (p->draw_rc_set)
 +            set_draw_plane_rect(hw, request, full);
 +        return;
@@ -286,7 +281,6 @@ index 32b1fc2..07cfebb 100644
 +    bool history = hw->ra_ctx->vo->opts->swapchain_depth <=
 +                   (int)MP_ARRAY_SIZE(p->drawn_before) + 1;
 +    if (drawn && p->current_frame.image && history) {
-+        // The flip may show an older frame of the swapchain
 +        rc = *drawn;
 +        for (int n = 0; n < MP_ARRAY_SIZE(p->drawn_before); n++) {
 +            if (mp_rect_w(p->drawn_before[n]) > 0 && mp_rect_h(p->drawn_before[n]) > 0) {
@@ -310,13 +304,9 @@ index 32b1fc2..07cfebb 100644
 +        p->drawn_before[0] = p->drawn_before[1] = full;
 +    }
 +
-+    // Sent with every frame once in use: a flip that fails loses its request.
 +    if (!p->draw_rc_set && mp_rect_equals(&rc, &full))
 +        return;
 +
-+    // No test commit here: if the driver refuses this rect, queue_flip
-+    // retries the flip with the whole plane (and stops trying partial
-+    // rects when the refusal is definitive).
 +    set_draw_plane_rect(hw, request, rc);
 +    p->draw_rc_set = true;
 +}
@@ -324,7 +314,7 @@ index 32b1fc2..07cfebb 100644
  static void drop_kept_handles(struct priv *p, int num)
  {
      for (int n = 0; n < num; n++) {
-@@ -281,6 +413,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -281,6 +406,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
      }
  
      set_current_frame(hw, &next_frame);
@@ -333,7 +323,7 @@ index 32b1fc2..07cfebb 100644
      return 0;
  
   fail:
-@@ -486,6 +620,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
+@@ -486,6 +613,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
      .device_type = AV_HWDEVICE_TYPE_DRM,
      .init = init_drmprime,
      .overlay_frame = overlay_frame,
@@ -341,7 +331,7 @@ index 32b1fc2..07cfebb 100644
      .uninit = uninit,
  };
  
-@@ -497,6 +632,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
+@@ -497,6 +625,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
      .device_type = AV_HWDEVICE_TYPE_V4L2REQUEST,
      .init = init_v4l2request,
      .overlay_frame = overlay_frame,
@@ -350,25 +340,34 @@ index 32b1fc2..07cfebb 100644
  };
  #endif
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index 1694200..7babde1 100644
+index 1694200..5bed13b 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
-@@ -327,8 +327,36 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+@@ -325,10 +325,46 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+     if (set_hdr)
+         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
  
++    bool partial = atomic_ctx->draw_plane_partial;
++    bool empty = partial && (!atomic_ctx->draw_plane_partial_crtc[2] ||
++                             !atomic_ctx->draw_plane_partial_crtc[3]);
++    if (empty)
++        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "FB_ID", 0);
++
      int ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, flags, drm);
  
-+    if (ret && atomic_ctx->draw_plane_partial) {
-+        // The hwdec overlay asked for only part of the draw plane and the
-+        // driver refused it: retry this flip with the whole plane on the
-+        // same request (a failed commit applies nothing). A definitive
-+        // refusal (EINVAL) disables partial rects; a transient one does
-+        // not, the hwdec re-sends its rect with the next frame.
++    if (ret && partial) {
 +        int err = errno;
-+        MP_WARN(ctx->vo, "Commit with a partial draw plane rect (%d,%d %dx%d) failed (%d: %s), retrying with the whole plane.\n",
-+                atomic_ctx->draw_plane_partial_crtc[0],
-+                atomic_ctx->draw_plane_partial_crtc[1],
-+                atomic_ctx->draw_plane_partial_crtc[2],
-+                atomic_ctx->draw_plane_partial_crtc[3], err, mp_strerror(err));
++        if (empty) {
++            drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "FB_ID", drm->fb->id);
++        } else {
++            MP_WARN(ctx->vo, "Commit with a partial draw plane rect (%d,%d %dx%d) failed (%d: %s), retrying with the whole plane.\n",
++                    atomic_ctx->draw_plane_partial_crtc[0],
++                    atomic_ctx->draw_plane_partial_crtc[1],
++                    atomic_ctx->draw_plane_partial_crtc[2],
++                    atomic_ctx->draw_plane_partial_crtc[3], err, mp_strerror(err));
++            if (err == EINVAL)
++                atomic_ctx->draw_plane_partial_disabled = true;
++        }
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "SRC_X", 0);
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "SRC_Y", 0);
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "SRC_W", drm->width << 16);
@@ -377,13 +376,14 @@ index 1694200..7babde1 100644
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_Y", 0);
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_W", drm->mode.mode.hdisplay);
 +        drm_object_set_property(atomic_ctx->request, atomic_ctx->draw_plane, "CRTC_H", drm->mode.mode.vdisplay);
-+        atomic_ctx->draw_plane_partial = false;
-+        if (err == EINVAL)
-+            atomic_ctx->draw_plane_partial_disabled = true;
 +        ret = drmModeAtomicCommit(drm->fd, atomic_ctx->request, flags, drm);
 +        if (ret)
 +            MP_WARN(ctx->vo, "Retry with the whole draw plane failed too: %s\n", mp_strerror(errno));
 +    }
++
++    atomic_ctx->draw_plane_partial = false;
++    memset(atomic_ctx->draw_plane_partial_crtc, 0,
++           sizeof(atomic_ctx->draw_plane_partial_crtc));
 +
      if (ret) {
 -        MP_WARN(ctx->vo, "Failed to commit atomic request: %s\n", mp_strerror(ret));

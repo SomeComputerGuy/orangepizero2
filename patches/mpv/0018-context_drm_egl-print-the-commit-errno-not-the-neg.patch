@@ -4,7 +4,8 @@ Date: Sun, 13 Dec 2026 16:00:00 +0000
 Subject: [PATCH 18/18] context_drm_egl: print the commit errno, not the negative
  return
 
-drmModeAtomicCommit returns -errno, so mp_strerror(ret) printed an unknown error. Pass -ret.
+drmModeAtomicCommit returns -errno, so mp_strerror(ret) printed an
+unknown error. Pass -ret.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>

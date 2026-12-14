@@ -1,7 +1,7 @@
-From ae29b8ecee9b9dd86bfa70111f98e410a15f0728 Mon Sep 17 00:00:00 2001
+From 7bcc4aa32395357f244ed202fb1da42d2a79b060 Mon Sep 17 00:00:00 2001
 From: Philip Langdale <philipl@overt.org>
 Date: Sun, 18 Aug 2024 17:43:41 -0700
-Subject: [PATCH 02/18] vo: hwdec: drmprime: add separate hwdecs for
+Subject: [PATCH 02/17] vo: hwdec: drmprime: add separate hwdecs for
  v4l2request
 
 With all the machinery in place, we can now add the v4l2request hwdecs with a
@@ -26,7 +26,7 @@ Link: https://github.com/mpv-player/mpv/pull/14690
  create mode 100644 video/v4l2request.c
 
 diff --git a/video/hwdec.c b/video/hwdec.c
-index deba518..de2ffec 100644
+index deba518e82..de2ffecc40 100644
 --- a/video/hwdec.c
 +++ b/video/hwdec.c
 @@ -125,6 +125,9 @@ static const struct hwcontext_fns *const hwcontext_fns[] = {
@@ -40,7 +40,7 @@ index deba518..de2ffec 100644
      &hwcontext_fns_vaapi,
  #endif
 diff --git a/video/hwdec.h b/video/hwdec.h
-index e7734e5..bf33738 100644
+index e7734e5d7e..bf337389cb 100644
 --- a/video/hwdec.h
 +++ b/video/hwdec.h
 @@ -119,6 +119,7 @@ extern const struct hwcontext_fns hwcontext_fns_cuda;
@@ -52,7 +52,7 @@ index e7734e5..bf33738 100644
  extern const struct hwcontext_fns hwcontext_fns_vdpau;
  
 diff --git a/video/out/gpu/hwdec.c b/video/out/gpu/hwdec.c
-index be39c50..f50b927 100644
+index be39c507d0..f50b927851 100644
 --- a/video/out/gpu/hwdec.c
 +++ b/video/out/gpu/hwdec.c
 @@ -38,6 +38,8 @@ extern const struct ra_hwdec_driver ra_hwdec_drmprime;
@@ -76,7 +76,7 @@ index be39c50..f50b927 100644
      &ra_hwdec_aimagereader,
  #endif
 diff --git a/video/out/hwdec/hwdec_drmprime.c b/video/out/hwdec/hwdec_drmprime.c
-index 7869eb1..446f63d 100644
+index 7869eb124a..446f63de44 100644
 --- a/video/out/hwdec/hwdec_drmprime.c
 +++ b/video/out/hwdec/hwdec_drmprime.c
 @@ -77,7 +77,7 @@ static const char *forked_pix_fmt_names[] = {
@@ -238,7 +238,7 @@ index 7869eb1..446f63d 100644
 +};
 +#endif
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 61514f8..689e9b0 100644
+index 61514f8e89..689e9b04e5 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -246,7 +246,7 @@ static void uninit(struct ra_hwdec *hw)
@@ -381,7 +381,7 @@ index 61514f8..689e9b0 100644
  };
 +#endif
 diff --git a/video/out/vo_dmabuf_wayland.c b/video/out/vo_dmabuf_wayland.c
-index 6b7c511..df97cd5 100644
+index 6b7c511d9a..df97cd57f4 100644
 --- a/video/out/vo_dmabuf_wayland.c
 +++ b/video/out/vo_dmabuf_wayland.c
 @@ -860,6 +860,7 @@ static int preinit(struct vo *vo)
@@ -394,7 +394,7 @@ index 6b7c511..df97cd5 100644
      return 0;
 diff --git a/video/v4l2request.c b/video/v4l2request.c
 new file mode 100644
-index 0000000..2aa4d14
+index 0000000000..2aa4d14fea
 --- /dev/null
 +++ b/video/v4l2request.c
 @@ -0,0 +1,34 @@

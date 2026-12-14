@@ -1,7 +1,7 @@
-From 172e6f8e1625a57f3b8c8a80b1c2dbf4c362c8a6 Mon Sep 17 00:00:00 2001
+From c2410e4c73a5a7bc230528274abe924e6ee9fec7 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 00:30:00 +0000
-Subject: [PATCH 05/18] osd: do not set up a libass renderer for an empty
+Subject: [PATCH 05/17] osd: do not set up a libass renderer for an empty
  overlay
 
 osd-overlay creates a libass renderer for every new overlay, on the
@@ -20,7 +20,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  1 file changed, 14 insertions(+), 6 deletions(-)
 
 diff --git a/sub/osd_libass.c b/sub/osd_libass.c
-index 8e79bd8..7c070a0 100644
+index 8e79bd8a2f..7c070a0b59 100644
 --- a/sub/osd_libass.c
 +++ b/sub/osd_libass.c
 @@ -94,12 +94,14 @@ void osd_destroy_backend(struct osd_state *osd)

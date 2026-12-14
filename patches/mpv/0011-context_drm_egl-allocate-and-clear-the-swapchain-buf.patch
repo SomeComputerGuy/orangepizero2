@@ -1,19 +1,18 @@
-From 5ae7b1a94cb9ac6f3262cb569414b4e4439a1b0d Mon Sep 17 00:00:00 2001
+From 4a639aab7e57b0f8123ffc373be95e2475b92d38 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 12:57:56 +0000
-Subject: [PATCH 12/18] context_drm_egl: allocate and clear the swapchain
+Subject: [PATCH 11/17] context_drm_egl: allocate and clear the swapchain
  buffers at init
 
-Mesa allocates the buffers of the GBM surface at their first use. At
-3840x2160 on an Allwinner H616 (Mali-G31) the first draw into each new
-buffer took 46 to 225 ms, against a frame time of 16.7 ms at 60 Hz, and
-1 to 13 frames at the start of every 4K clip were dropped.
+Mesa allocates the buffers of the GBM surface at their first use, and
+the first draw into each new buffer at 3840x2160 on an Allwinner H616
+(Mali-G31) is slow enough to drop frames at the start of playback.
+Allocating a buffer at init alone does not help: the first draw into it
+during playback is still slow.
 
-Allocating the buffers at init alone (lock and release each once) left
-the first draw into each of them slow: 12 ms plus 12 ms in
-eglSwapBuffers, still 1 to 3 dropped frames at 60 Hz. Also draw a clear
-into each buffer before its swap at init, so that the buffers are
-allocated, drawn into and have a framebuffer before playback starts.
+Allocate the swapchain buffers at init and draw a clear into each one
+before its swap, so that the buffers are allocated, drawn into and have
+a framebuffer before playback starts.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
@@ -22,10 +21,10 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  1 file changed, 19 insertions(+)
 
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index 8edcef8..d4516af 100644
+index 143a12a188..3eb04cead9 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
-@@ -675,6 +675,25 @@ static bool drm_egl_init(struct ra_ctx *ctx)
+@@ -669,6 +669,25 @@ static bool drm_egl_init(struct ra_ctx *ctx)
          goto err;
      }
  

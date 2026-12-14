@@ -1,7 +1,7 @@
-From 661d8f13fe17fa10e89dacf77313e3f6bba0676d Mon Sep 17 00:00:00 2001
+From 61063866c615f446faddabeba9d62c8cd3b2e106 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 00:30:00 +0000
-Subject: [PATCH 04/18] vo_gpu/drm: do not set SDR on a connector that signals
+Subject: [PATCH 04/17] vo_gpu/drm: do not set SDR on a connector that signals
  SDR
 
 The first page flip that follows the first rendered frame sets the
@@ -29,7 +29,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  3 files changed, 48 insertions(+), 5 deletions(-)
 
 diff --git a/video/out/drm_common.c b/video/out/drm_common.c
-index ffc5ebf..a2d17cf 100644
+index ffc5ebfbad..a2d17cf2b5 100644
 --- a/video/out/drm_common.c
 +++ b/video/out/drm_common.c
 @@ -520,7 +520,8 @@ static void restore_sdr(struct vo_drm_state *drm)
@@ -110,7 +110,7 @@ index ffc5ebf..a2d17cf 100644
          .hdmi_metadata_type1.display_primaries[0].x = lrintf(hdr->prim.red.x * DRM_PRIM_FACTOR),
          .hdmi_metadata_type1.display_primaries[0].y = lrintf(hdr->prim.red.y * DRM_PRIM_FACTOR),
 diff --git a/video/out/drm_common.h b/video/out/drm_common.h
-index ad984e9..4123e31 100644
+index ad984e9a2d..4123e31f32 100644
 --- a/video/out/drm_common.h
 +++ b/video/out/drm_common.h
 @@ -91,6 +91,8 @@ struct framebuffer {
@@ -123,7 +123,7 @@ index ad984e9..4123e31 100644
  
  struct drm_mode {
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index fc78f13..3efcad2 100644
+index fc78f13f0e..3efcad2caf 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
 @@ -321,13 +321,18 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)

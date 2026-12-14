@@ -1,33 +1,31 @@
-From 40220dc9fb46d5e67c49adc4dca364a4c8f5f45a Mon Sep 17 00:00:00 2001
+From e1e92e19ee38fbf5078ccd81c4c2d83efac036d6 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 16:13:49 +0000
-Subject: [PATCH 13/18] player: add --video-start-frames
+Subject: [PATCH 12/17] player: add --video-start-frames
 
 Playback starts as soon as 2 frames are decoded. A hardware decoder
 that is slower for the first frames of a stream than for the rest then
-falls behind the display, and the frames of the first fraction of a
-second are dropped. On the Allwinner H616 the first 8 frames of a 4K
-HEVC stream take 16 to 33 ms each in the video engine, later frames
-10 to 13 ms, so 4K 60 fps playback dropped 1 to 9 frames 0.08 to
-0.26 s after the start.
+falls behind the display, and the first frames are dropped.
 
 Add an option to decode more frames before the first one is shown, so
-the decoder has frames in hand when the display starts.
+the decoder has frames in hand when the display starts. The option has
+no effect when frame lookahead is off (--untimed,
+--video-latency-hacks, a VO without lookahead support).
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- DOCS/man/options.rst | 10 ++++++++++
+ DOCS/man/options.rst | 12 ++++++++++++
  options/options.c    |  2 ++
  options/options.h    |  1 +
  player/video.c       |  9 ++++++---
- 4 files changed, 19 insertions(+), 3 deletions(-)
+ 4 files changed, 21 insertions(+), 3 deletions(-)
 
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
-index a850ea0..12cf6df 100644
+index a850ea00b1..a54eced0f6 100644
 --- a/DOCS/man/options.rst
 +++ b/DOCS/man/options.rst
-@@ -1251,6 +1251,16 @@ Video
+@@ -1251,6 +1251,18 @@ Video
          ``--vo=vdpau`` has its own code for the ``vo`` framedrop mode. Slight
          differences to other VOs are possible.
  
@@ -39,13 +37,15 @@ index a850ea0..12cf6df 100644
 +    The frames held take decoder surfaces (see ``--hwdec-extra-frames``).
 +    Every seek also waits for this many frames after the target before the
 +    first one is shown: low frame rate or live streams start that many frame
-+    durations later.
++    durations later. Has no effect with ``--untimed``,
++    ``--video-latency-hacks``, or VOs that do not support frame lookahead.
++    On fixed-pool hwdecs, raise ``--hwdec-extra-frames`` by the same amount.
 +
  ``--video-latency-hacks=<yes|no>``
      Enable some things which tend to reduce video latency by 1 or 2 frames
      (default: no). Note that this option might be removed without notice once
 diff --git a/options/options.c b/options/options.c
-index 716c3e6..3ebe268 100644
+index 716c3e6f10..3ebe268516 100644
 --- a/options/options.c
 +++ b/options/options.c
 @@ -809,6 +809,7 @@ static const m_option_t mp_opts[] = {
@@ -65,7 +65,7 @@ index 716c3e6..3ebe268 100644
      .term_osd_bar_chars = "[-+-]",
      .consolecontrols = true,
 diff --git a/options/options.h b/options/options.h
-index 12dafea..1a1561b 100644
+index 12dafea1e2..1a1561b192 100644
 --- a/options/options.h
 +++ b/options/options.h
 @@ -265,6 +265,7 @@ typedef struct MPOpts {
@@ -77,7 +77,7 @@ index 12dafea..1a1561b 100644
      bool term_osd_bar;
      char *term_osd_bar_chars;
 diff --git a/player/video.c b/player/video.c
-index 0e1ac29..d1c36cd 100644
+index 0e1ac290d2..d1c36cde6a 100644
 --- a/player/video.c
 +++ b/player/video.c
 @@ -429,9 +429,12 @@ static int get_req_frames(struct MPContext *mpctx, bool eof)

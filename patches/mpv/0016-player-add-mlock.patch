@@ -1,7 +1,7 @@
-From 997d828ec96497034bb30384e36b2af520565f6a Mon Sep 17 00:00:00 2001
+From 48fee5c2d3074e44969b94b78677803134720791 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 14 Dec 2026 01:15:21 +0000
-Subject: [PATCH 17/18] player: add --mlock
+Subject: [PATCH 16/17] player: add --mlock
 
 On a board that plays from an SD card, a write burst to the card (a
 copied file) holds every read for seconds. When the kernel has evicted
@@ -25,10 +25,10 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  4 files changed, 57 insertions(+)
 
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
-index 12cf6df..0cce006 100644
+index a54eced0f6..26c3fe447d 100644
 --- a/DOCS/man/options.rst
 +++ b/DOCS/man/options.rst
-@@ -8093,6 +8093,18 @@ Miscellaneous
+@@ -8095,6 +8095,18 @@ Miscellaneous
  
      Default: yes (except for libmpv)
  
@@ -48,7 +48,7 @@ index 12cf6df..0cce006 100644
      Force the contents of the ``media-title`` property to this value. Useful
      for scripts which want to set a title, without overriding the user's
 diff --git a/options/options.c b/options/options.c
-index 3ebe268..bb1ce3a 100644
+index 3ebe268516..bb1ce3a58b 100644
 --- a/options/options.c
 +++ b/options/options.c
 @@ -543,6 +543,7 @@ static const m_option_t mp_opts[] = {
@@ -60,7 +60,7 @@ index 3ebe268..bb1ce3a 100644
      {"config-dir", OPT_STRING(force_configdir),
          .flags = M_OPT_NOCFG | M_OPT_PRE_PARSE | M_OPT_FILE},
 diff --git a/options/options.h b/options/options.h
-index 1a1561b..3eb1d3c 100644
+index 1a1561b192..3eb1d3cfb6 100644
 --- a/options/options.h
 +++ b/options/options.h
 @@ -363,6 +363,7 @@ typedef struct MPOpts {
@@ -72,7 +72,7 @@ index 1a1561b..3eb1d3c 100644
      struct mp_bluray_opts *stream_bluray_opts;
      struct cdda_opts *stream_cdda_opts;
 diff --git a/player/main.c b/player/main.c
-index 37eb6b1..363f50a 100644
+index 37eb6b18f5..363f50a2c2 100644
 --- a/player/main.c
 +++ b/player/main.c
 @@ -23,6 +23,15 @@

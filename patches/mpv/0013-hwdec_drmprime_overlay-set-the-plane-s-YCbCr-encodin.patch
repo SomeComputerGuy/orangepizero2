@@ -1,7 +1,7 @@
-From 517927d63c406dde72eca67ab2b04d111676b418 Mon Sep 17 00:00:00 2001
+From c5ef9440e6d06c820b8c6c0ba582f3419dabc546 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 22:02:33 +0000
-Subject: [PATCH 14/18] hwdec_drmprime_overlay: set the plane's YCbCr encoding
+Subject: [PATCH 13/17] hwdec_drmprime_overlay: set the plane's YCbCr encoding
  and range
 
 The video plane was left at the driver's default COLOR_ENCODING and
@@ -19,7 +19,7 @@ once, instead of silently keeping the previous file's setting.
  3 files changed, 61 insertions(+), 2 deletions(-)
 
 diff --git a/video/out/drm_atomic.c b/video/out/drm_atomic.c
-index ffdaa39..0e7b7a2 100644
+index ffdaa391f0..0e7b7a2384 100644
 --- a/video/out/drm_atomic.c
 +++ b/video/out/drm_atomic.c
 @@ -107,6 +107,25 @@ int drm_object_set_property(drmModeAtomicReq *request, struct drm_object *object
@@ -73,7 +73,7 @@ index ffdaa39..0e7b7a2 100644
      return ret;
  }
 diff --git a/video/out/drm_atomic.h b/video/out/drm_atomic.h
-index a8b7670..7b2089f 100644
+index a8b7670308..7b2089fbdc 100644
 --- a/video/out/drm_atomic.h
 +++ b/video/out/drm_atomic.h
 @@ -41,6 +41,8 @@ struct drm_atomic_plane_state {
@@ -95,10 +95,10 @@ index a8b7670..7b2089f 100644
  struct drm_object *drm_object_create(struct mp_log *log, int fd, uint32_t object_id, uint32_t type);
  void drm_object_free(struct drm_object *object);
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 668de29..b05385d 100644
+index 852513a426..78ec814b39 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
-@@ -317,6 +317,37 @@ static void disable_video_plane(struct ra_hwdec *hw)
+@@ -311,6 +311,37 @@ static void disable_video_plane(struct ra_hwdec *hw)
      }
  }
  
@@ -136,7 +136,7 @@ index 668de29..b05385d 100644
  static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
                           struct mp_rect *src, struct mp_rect *dst, bool newframe)
  {
-@@ -385,6 +416,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -379,6 +410,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "CRTC_W",  dstw);
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "CRTC_H",  dsth);
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "ZPOS",    0);

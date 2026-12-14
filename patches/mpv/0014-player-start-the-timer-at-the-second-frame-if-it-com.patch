@@ -1,7 +1,7 @@
-From aeb765ad68e2d2a6b768dfbc0292b80f2acf4273 Mon Sep 17 00:00:00 2001
+From 5faafc3b08e38d112ecf248dfdaef950815aaa5e Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 23:41:28 +0000
-Subject: [PATCH 15/18] player: start the timer at the second frame if it comes
+Subject: [PATCH 14/17] player: start the timer at the second frame if it comes
  late
 
 Without audio the frame timer starts when the first frame is on screen.
@@ -24,7 +24,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  1 file changed, 4 insertions(+)
 
 diff --git a/player/video.c b/player/video.c
-index d1c36cd..84a4ea6 100644
+index d1c36cde6a..84a4ea6218 100644
 --- a/player/video.c
 +++ b/player/video.c
 @@ -633,6 +633,10 @@ static void update_avsync_before_frame(struct MPContext *mpctx)

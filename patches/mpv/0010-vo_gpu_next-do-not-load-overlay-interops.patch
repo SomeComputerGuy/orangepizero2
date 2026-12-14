@@ -1,7 +1,7 @@
-From a5b56631d3a50089f8685863ceb80e200615079d Mon Sep 17 00:00:00 2001
+From 85468f83476a49b3f1dbeb2609aa6d13102c4446 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 09:02:23 +0000
-Subject: [PATCH 10/18] vo_gpu_next: do not load overlay interops
+Subject: [PATCH 10/17] vo_gpu_next: do not load overlay interops
 
 vo_gpu_next only maps frames. With --gpu-hwdec-interop=drmprime-overlay
 it loaded the overlay interop and dereferenced its missing mapper in
@@ -21,7 +21,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  3 files changed, 6 insertions(+)
 
 diff --git a/video/out/gpu/hwdec.c b/video/out/gpu/hwdec.c
-index f50b927..8fecdf8 100644
+index f50b927851..8fecdf87d8 100644
 --- a/video/out/gpu/hwdec.c
 +++ b/video/out/gpu/hwdec.c
 @@ -232,6 +232,9 @@ int ra_hwdec_validate_drivers_only_opt(struct mp_log *log,
@@ -35,7 +35,7 @@ index f50b927..8fecdf8 100644
      for (int j = 0; j < ctx->num_hwdecs; j++) {
          if (ctx->hwdecs[j]->driver == drv)
 diff --git a/video/out/gpu/hwdec.h b/video/out/gpu/hwdec.h
-index 545baef..0f42269 100644
+index 545baef865..0f42269126 100644
 --- a/video/out/gpu/hwdec.h
 +++ b/video/out/gpu/hwdec.h
 @@ -14,6 +14,8 @@ struct ra_hwdec_ctx {
@@ -48,7 +48,7 @@ index 545baef..0f42269 100644
      bool loading_done;
      struct ra_hwdec **hwdecs;
 diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
-index 2d95eb8..6255e89 100644
+index 2d95eb85b8..6255e897cc 100644
 --- a/video/out/vo_gpu_next.c
 +++ b/video/out/vo_gpu_next.c
 @@ -2153,6 +2153,7 @@ static int preinit(struct vo *vo)

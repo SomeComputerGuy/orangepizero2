@@ -1,13 +1,12 @@
-From fcce497bb12ced68073a2ccce6b2b8ca121cc8eb Mon Sep 17 00:00:00 2001
+From ba0f6e9cad67969d527df13df46c70552078b2e1 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 02:26:03 +0000
-Subject: [PATCH 06/18] hwdec_drmprime_overlay: put AFBC frames from
+Subject: [PATCH 06/17] hwdec_drmprime_overlay: put AFBC frames from
  v4l2request on the plane
 
 A stateless decoder may be able to write AFBC compressed frames (Cedrus
 on the Allwinner H6/H616), which cost it and the display engine much
-less memory bandwidth than linear NV12: on an H616, 4K H.264 and H.265
-decode into NV12 falls below real time while a 4K mode is scanned out.
+less memory bandwidth than linear NV12 frames.
 FFmpeg's v4l2request device uses such a format when it is created with
 afbc=1, but the frames can then only be shown by a plane that takes the
 modifier.
@@ -15,6 +14,8 @@ modifier.
 Ask for AFBC when the drmprime video plane lists the 8 and 10-bit YUV
 4:2:0 formats with the AFBC layout of that hwcontext in IN_FORMATS. The
 other v4l2request interops keep their own device and get linear frames.
+If creating the device with afbc=1 fails (an FFmpeg without the option),
+retry without it and use linear frames.
 
 A decoder can store the picture at an offset in its buffer (Cedrus:
 4 lines down for H.264 and H.265 AFBC), which arrives here as a source
@@ -25,11 +26,11 @@ the rectangle lies inside it.
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/out/hwdec/hwdec_drmprime_overlay.c | 55 +++++++++++++++++++++++-
- 1 file changed, 53 insertions(+), 2 deletions(-)
+ video/out/hwdec/hwdec_drmprime_overlay.c | 64 +++++++++++++++++++++++-
+ 1 file changed, 62 insertions(+), 2 deletions(-)
 
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 689e9b0..05a3252 100644
+index 689e9b04e5..bec61f3057 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -23,6 +23,8 @@
@@ -97,7 +98,7 @@ index 689e9b0..05a3252 100644
  
      int ret = pre_init(hw);
      if (ret < 0)
-@@ -355,9 +394,21 @@ static int init_v4l2request(struct ra_hwdec *hw)
+@@ -355,9 +394,30 @@ static int init_v4l2request(struct ra_hwdec *hw)
       *
       * FIXME: Create hwdevice based on type in AVCodecHWConfig
       */
@@ -116,6 +117,15 @@ index 689e9b0..05a3252 100644
                                   AV_HWDEVICE_TYPE_V4L2REQUEST,
 -                                 NULL, NULL, 0);
 +                                 NULL, opts, 0);
++    if (ret < 0 && opts) {
++        MP_VERBOSE(hw, "Creating the hwdevice with AFBC failed (%s), "
++                   "retrying without it.\n", av_err2str(ret));
++        av_dict_free(&opts);
++        opts = NULL;
++        ret = av_hwdevice_ctx_create(&p->hwctx.av_device_ref,
++                                     AV_HWDEVICE_TYPE_V4L2REQUEST,
++                                     NULL, NULL, 0);
++    }
 +    av_dict_free(&opts);
      if (ret < 0) {
          MP_VERBOSE(hw, "Failed to create hwdevice_ctx: %s\n", av_err2str(ret));

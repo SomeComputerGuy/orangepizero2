@@ -1,7 +1,7 @@
-From 9eaf2358514808dbc8e87a9c5b11973ac5b589a4 Mon Sep 17 00:00:00 2001
+From 40133f1e5cf484a6eb5a59bbf0a9a87cab978d38 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 23:41:28 +0000
-Subject: [PATCH 16/18] vo: drop a late frame by the last vblank, not the
+Subject: [PATCH 15/17] vo: drop a late frame by the last vblank, not the
  wakeup
 
 Without display sync a frame is dropped when its end time is before the
@@ -23,11 +23,11 @@ threshold never moves past the old one.
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/out/vo.c | 18 +++++++++++++++++-
- 1 file changed, 17 insertions(+), 1 deletion(-)
+ video/out/vo.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
 
 diff --git a/video/out/vo.c b/video/out/vo.c
-index c9cde30..b34a821 100644
+index c9cde30478..f704edb11f 100644
 --- a/video/out/vo.c
 +++ b/video/out/vo.c
 @@ -149,6 +149,7 @@ struct vo_internal {
@@ -46,19 +46,14 @@ index c9cde30..b34a821 100644
      in->delayed_count = 0;
      talloc_free(in->frame_queued);
      in->frame_queued = NULL;
-@@ -950,8 +952,19 @@ static bool render_frame(struct vo *vo)
+@@ -950,8 +952,14 @@ static bool render_frame(struct vo *vo)
      // Time at which we should flip_page on the VO.
      int64_t target = frame->display_synced ? 0 : pts - in->flip_queue_offset;
  
-+    // A frame drawn now can be shown at the next vblank at the earliest, so a
-+    // VO thread that returns late after the last vblank does not make it late.
-+    // Judge it at that vblank, found on the vsync grid from the presentation
-+    // feedback (which can lag by a few flips).
 +    int64_t drop_time = now;
 +    if (in->flip_vsync > 0 && in->vsync_interval > 1 && now >= in->flip_vsync) {
 +        int64_t vsyncs = (now - in->flip_vsync) / in->vsync_interval;
-+        if (vsyncs <= vo->opts->swapchain_depth + 1)
-+            drop_time = in->flip_vsync + (int64_t)(vsyncs * in->vsync_interval);
++        drop_time = in->flip_vsync + (int64_t)(vsyncs * in->vsync_interval);
 +    }
 +
      // "normal" strict drop threshold.
@@ -67,7 +62,7 @@ index c9cde30..b34a821 100644
  
      in->dropped_frame &= !frame->display_synced;
      in->dropped_frame &= !(vo->driver->caps & VO_CAP_FRAMEDROP);
-@@ -1023,6 +1036,8 @@ static bool render_frame(struct vo *vo)
+@@ -1023,6 +1031,8 @@ static bool render_frame(struct vo *vo)
          if (vo->driver->get_vsync)
              vo->driver->get_vsync(vo, &vsync);
  
@@ -76,7 +71,7 @@ index c9cde30..b34a821 100644
          // Make up some crap if presentation feedback is missing.
          if (vsync.last_queue_display_time <= 0)
              vsync.last_queue_display_time = mp_time_ns();
-@@ -1032,6 +1047,7 @@ static bool render_frame(struct vo *vo)
+@@ -1032,6 +1042,7 @@ static bool render_frame(struct vo *vo)
          mp_mutex_lock(&in->lock);
          in->dropped_frame = prev_drop_count < vo->in->drop_count;
          in->rendering = false;

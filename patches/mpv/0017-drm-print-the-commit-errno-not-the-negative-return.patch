@@ -1,7 +1,7 @@
-From 0b2117edf57d6fb41877a3330ea655008dd8c892 Mon Sep 17 00:00:00 2001
+From aa8572850ac0737474f609fe8132df80563c88c7 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 14 Dec 2026 01:15:24 +0000
-Subject: [PATCH 18/18] drm: print the commit errno, not the negative return
+Subject: [PATCH 17/17] drm: print the commit errno, not the negative return
 
 drmModeAtomicCommit returns -errno, so mp_strerror(ret) printed an
 unknown error. Pass -ret. The same bug was in restore_sdr(); fix both
@@ -15,7 +15,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  2 files changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/video/out/drm_common.c b/video/out/drm_common.c
-index a2d17cf..8dcfdd2 100644
+index a2d17cf2b5..8dcfdd25f5 100644
 --- a/video/out/drm_common.c
 +++ b/video/out/drm_common.c
 @@ -524,7 +524,7 @@ static void restore_sdr(struct vo_drm_state *drm)
@@ -28,10 +28,10 @@ index a2d17cf..8dcfdd2 100644
  
  static bool setup_connector(struct vo_drm_state *drm, const drmModeRes *res,
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index d4516af..11893e5 100644
+index 3eb04cead9..b80d37d582 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
-@@ -395,7 +395,7 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+@@ -389,7 +389,7 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
             sizeof(atomic_ctx->draw_plane_partial_crtc));
  
      if (ret) {

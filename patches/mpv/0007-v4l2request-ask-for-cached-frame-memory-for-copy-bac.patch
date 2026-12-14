@@ -1,25 +1,25 @@
-From 47b799ef5d5c1c32600455869fcff059ed79ff79 Mon Sep 17 00:00:00 2001
+From 18857267091f245ca3a2b8403119719a04b3e5e5 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 08:27:17 +0000
-Subject: [PATCH 07/18] v4l2request: ask for cached frame memory for copy-back
+Subject: [PATCH 07/17] v4l2request: ask for cached frame memory for copy-back
  decoding
 
 v4l2request-copy downloads every decoded frame. The decoder's buffers
-are uncached memory by default, and the copy out of them is several
-times slower than a copy from cached memory.
+are uncached memory by default, and the copy out of them is slow.
 
 Create the device of the copy-back mode with cached=1, which makes
 FFmpeg's v4l2request hwcontext ask the driver for cached buffer memory.
-An FFmpeg or a driver without it decodes as before.
+If that creation fails (an FFmpeg without the option), retry without
+it, so decoding falls back to the uncached frames of before.
 
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/v4l2request.c | 9 ++++++++-
- 1 file changed, 8 insertions(+), 1 deletion(-)
+ video/v4l2request.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
 
 diff --git a/video/v4l2request.c b/video/v4l2request.c
-index 2aa4d14..91dec1d 100644
+index 2aa4d14fea..6047471510 100644
 --- a/video/v4l2request.c
 +++ b/video/v4l2request.c
 @@ -15,6 +15,7 @@
@@ -30,7 +30,7 @@ index 2aa4d14..91dec1d 100644
  #include <libavutil/hwcontext.h>
  
  #include "hwdec.h"
-@@ -23,7 +24,13 @@ static struct AVBufferRef *v4l2request_create_standalone(struct mpv_global *glob
+@@ -23,7 +24,17 @@ static struct AVBufferRef *v4l2request_create_standalone(struct mpv_global *glob
          struct mp_log *log, struct hwcontext_create_dev_params *params)
  {
      AVBufferRef* ref = NULL;
@@ -40,7 +40,11 @@ index 2aa4d14..91dec1d 100644
 +    // This device is for copy-back decoding (v4l2request-copy): every frame
 +    // is read by the CPU.
 +    av_dict_set(&opts, "cached", "1", 0);
-+    av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_V4L2REQUEST, NULL, opts, 0);
++    if (av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_V4L2REQUEST, NULL, opts, 0) < 0) {
++        av_dict_free(&opts);
++        opts = NULL;
++        av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_V4L2REQUEST, NULL, NULL, 0);
++    }
 +    av_dict_free(&opts);
  
      return ref;

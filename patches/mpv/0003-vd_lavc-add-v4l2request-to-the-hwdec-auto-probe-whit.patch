@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 81cac3d63a0cbb86b5079efa8e3468d8f3e9bdea Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Fri, 30 Oct 2026 12:00:00 +0000
-Subject: [PATCH 3/3] vd_lavc: add v4l2request to the hwdec auto-probe whitelist
+Subject: [PATCH 03/18] vd_lavc: add v4l2request to the hwdec auto-probe
+ whitelist
 
 The v4l2request hwdecs (V4L2 stateless decoders through FFmpeg's V4L2
 Request API hwaccels) are not in hwdec_autoprobe_info, so --hwdec=auto,
@@ -13,10 +14,11 @@ i.MX8M, MediaTek, Raspberry Pi 5 HEVC), even when the decoder is there.
 
 v4l2request is as safe to probe as drm:
 - the hwaccel only binds to a decoder that it has probed: the media
-  device's video node must list the codec's OUTPUT pixel format and the
-  stream's frame size (VIDIOC_ENUM_FMT/ENUM_FRAMESIZES). Otherwise frames
-  context creation fails, get_format_hwdec() sets hwdec_failed and mpv
-  moves on to the next hwdec or software, as for any other failing hwdec;
+  device's video node must list the codec's OUTPUT pixel format and
+  the stream's frame size (VIDIOC_ENUM_FMT/ENUM_FRAMESIZES). Otherwise
+  frames context creation fails, get_format_hwdec() sets hwdec_failed
+  and mpv moves on to the next hwdec or software, as for any other
+  failing hwdec;
 - frames are DRM PRIME dmabufs, imported by the same drmprime interop as
   --hwdec=drm, or downloaded with av_hwframe_transfer_data() for -copy;
 - on systems without V4L2 stateless decoders it is never selected.
@@ -25,7 +27,8 @@ Place it right after drm (and v4l2request-copy after drm-copy), i.e.
 after vaapi/nvdec/vulkan, so systems with a native GPU decoder behave
 exactly as before.
 
-Assisted-by: Claude:claude-opus-5-5
+Assisted-by: LLM
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
  DOCS/interface-changes/hwdec-v4l2request-auto.txt | 1 +
  DOCS/man/options.rst                              | 4 ++++
@@ -75,3 +78,6 @@ index 399e1d5..75a29aa 100644
      {"mediacodec-copy", HWDEC_FLAG_AUTO | HWDEC_FLAG_WHITELIST},
      {"videotoolbox-copy", HWDEC_FLAG_AUTO | HWDEC_FLAG_WHITELIST},
      {0}
+-- 
+2.55.0
+

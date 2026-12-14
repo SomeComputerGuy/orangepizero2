@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From fdc38c9ac80b7a1e487188fae84dfa451c282756 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 08:53:27 +0000
-Subject: [PATCH 08/13] hwdec_drmprime_overlay: keep the GEM handles of the
+Subject: [PATCH 08/18] hwdec_drmprime_overlay: keep the GEM handles of the
  decoder's buffers
 
 The GEM handles of a frame were closed when its framebuffer was
@@ -14,14 +14,19 @@ flush per frame.
 Keep a reference on the handles of the frames of a pool until a frame
 of another pool arrives or the overlay is cleared.
 
+Release every frame slot on clear and uninit, not only while the
+oldest slot holds a framebuffer: after one or two shown frames one
+frame (framebuffer, handle ref and image with its decoder pool) was
+never released.
+
 Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
- video/out/hwdec/hwdec_drmprime_overlay.c | 55 ++++++++++++++++++++++++
- 1 file changed, 55 insertions(+)
+ video/out/hwdec/hwdec_drmprime_overlay.c | 62 +++++++++++++++++++++++-
+ 1 file changed, 60 insertions(+), 2 deletions(-)
 
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 05a3252..32b1fc2 100644
+index 05a3252..4256b80 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -40,6 +40,8 @@
@@ -100,19 +105,30 @@ index 05a3252..32b1fc2 100644
  
              if (request) {
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "FB_ID", next_frame.fb.fb_id);
-@@ -224,6 +277,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -222,8 +275,10 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+     } else {
+         disable_video_plane(hw);
  
-         while (p->old_frame.fb.fb_id)
+-        while (p->old_frame.fb.fb_id)
++        while (p->current_frame.image || p->last_frame.image ||
++               p->old_frame.image || p->old_frame.fb.fb_id)
            set_current_frame(hw, NULL);
 +        drop_all_kept_handles(p);
      }
  
      set_current_frame(hw, &next_frame);
-@@ -240,6 +294,7 @@ static void uninit(struct ra_hwdec *hw)
+@@ -239,7 +294,10 @@ static void uninit(struct ra_hwdec *hw)
+     struct priv *p = hw->priv;
  
      disable_video_plane(hw);
-     set_current_frame(hw, NULL);
+-    set_current_frame(hw, NULL);
++    while (p->current_frame.image || p->last_frame.image ||
++           p->old_frame.image || p->old_frame.fb.fb_id)
++      set_current_frame(hw, NULL);
 +    drop_all_kept_handles(p);
  
      hwdec_devices_remove(hw->devs, &p->hwctx);
      av_buffer_unref(&p->hwctx.av_device_ref);
+-- 
+2.55.0
+

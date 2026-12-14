@@ -1,29 +1,28 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 517927d63c406dde72eca67ab2b04d111676b418 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 22:02:33 +0000
-Subject: [PATCH 14/16] hwdec_drmprime_overlay: set the plane's YCbCr encoding
+Subject: [PATCH 14/18] hwdec_drmprime_overlay: set the plane's YCbCr encoding
  and range
 
 The video plane was left at the driver's default COLOR_ENCODING and
-COLOR_RANGE (BT.709 limited range on most drivers), so BT.601 and
-full-range video, e.g. MJPEG, was shown with the wrong colours.
+COLOR_RANGE, so video with another matrix or range (BT.601, full
+range, e.g. MJPEG) was shown with the wrong colours.
 
 Set both from the image's colour parameters, and restore them with the
-rest of the plane state.
-
-Assisted-by: LLM
-Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+rest of the plane state. If the plane does not list the wanted
+encoding or range, fall back to BT.709 or limited range and log it
+once, instead of silently keeping the previous file's setting.
 ---
- video/out/drm_atomic.c                   | 25 ++++++++++++++++++++++--
- video/out/drm_atomic.h                   |  4 ++++
- video/out/hwdec/hwdec_drmprime_overlay.c | 17 ++++++++++++++++
- 3 files changed, 44 insertions(+), 2 deletions(-)
+ video/out/drm_atomic.c                   | 27 ++++++++++++++++++--
+ video/out/drm_atomic.h                   |  4 +++
+ video/out/hwdec/hwdec_drmprime_overlay.c | 32 ++++++++++++++++++++++++
+ 3 files changed, 61 insertions(+), 2 deletions(-)
 
 diff --git a/video/out/drm_atomic.c b/video/out/drm_atomic.c
-index ffdaa39..a5d4c37 100644
+index ffdaa39..0e7b7a2 100644
 --- a/video/out/drm_atomic.c
 +++ b/video/out/drm_atomic.c
-@@ -107,6 +107,23 @@ int drm_object_set_property(drmModeAtomicReq *request, struct drm_object *object
+@@ -107,6 +107,25 @@ int drm_object_set_property(drmModeAtomicReq *request, struct drm_object *object
      return -EINVAL;
  }
  
@@ -32,8 +31,10 @@ index ffdaa39..a5d4c37 100644
 +{
 +    for (int i = 0; i < object->props->count_props; i++) {
 +        drmModePropertyRes *info = object->props_info[i];
-+        if (strcasecmp(name, info->name) || !drm_property_type_is(info, DRM_MODE_PROP_ENUM))
++        if (strcasecmp(name, info->name))
 +            continue;
++        if (!drm_property_type_is(info, DRM_MODE_PROP_ENUM))
++            return -ENOENT;
 +        for (int j = 0; j < info->count_enums; j++) {
 +            if (!strcmp(enum_name, info->enums[j].name))
 +                return drm_object_set_property(request, object, name, info->enums[j].value);
@@ -41,13 +42,13 @@ index ffdaa39..a5d4c37 100644
 +        return -EINVAL;
 +    }
 +
-+    return -EINVAL;
++    return -ENOENT;
 +}
 +
  struct drm_object *drm_object_create(struct mp_log *log, int fd,
                                       uint32_t object_id, uint32_t type)
  {
-@@ -331,8 +348,10 @@ static bool drm_atomic_save_plane_state(struct drm_object *plane,
+@@ -331,8 +350,10 @@ static bool drm_atomic_save_plane_state(struct drm_object *plane,
          ret = false;
      if (0 > drm_object_get_property(plane, "CRTC_H", &plane_state->crtc_h))
          ret = false;
@@ -59,7 +60,7 @@ index ffdaa39..a5d4c37 100644
  
      return ret;
  }
-@@ -366,8 +385,10 @@ static bool drm_atomic_restore_plane_state(drmModeAtomicReq *request,
+@@ -366,8 +387,10 @@ static bool drm_atomic_restore_plane_state(drmModeAtomicReq *request,
          ret = false;
      if (0 > drm_object_set_property(request, plane, "CRTC_H", plane_state->crtc_h))
          ret = false;
@@ -72,7 +73,7 @@ index ffdaa39..a5d4c37 100644
      return ret;
  }
 diff --git a/video/out/drm_atomic.h b/video/out/drm_atomic.h
-index 499aa33..9dd83b3 100644
+index a8b7670..7b2089f 100644
 --- a/video/out/drm_atomic.h
 +++ b/video/out/drm_atomic.h
 @@ -41,6 +41,8 @@ struct drm_atomic_plane_state {
@@ -84,7 +85,7 @@ index 499aa33..9dd83b3 100644
  };
  
  // Used to store the restore state for VT switching and uninit
-@@ -83,6 +85,8 @@ int drm_object_create_properties(struct mp_log *log, int fd, struct drm_object *
+@@ -90,6 +92,8 @@ int drm_object_create_properties(struct mp_log *log, int fd, struct drm_object *
  void drm_object_free_properties(struct drm_object *object);
  int drm_object_get_property(struct drm_object *object, char *name, uint64_t *value);
  int drm_object_set_property(drmModeAtomicReq *request, struct drm_object *object, char *name, uint64_t value);
@@ -94,14 +95,15 @@ index 499aa33..9dd83b3 100644
  struct drm_object *drm_object_create(struct mp_log *log, int fd, uint32_t object_id, uint32_t type);
  void drm_object_free(struct drm_object *object);
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index c977855..ed4155a 100644
+index 668de29..b05385d 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
-@@ -298,6 +298,22 @@ static void disable_video_plane(struct ra_hwdec *hw)
+@@ -317,6 +317,37 @@ static void disable_video_plane(struct ra_hwdec *hw)
      }
  }
  
-+static void set_plane_color(struct drm_object *plane, drmModeAtomicReq *request,
++static void set_plane_color(struct mp_log *log, struct drm_object *plane,
++                            drmModeAtomicReq *request,
 +                            const struct pl_color_repr *repr)
 +{
 +    const char *enc;
@@ -111,20 +113,34 @@ index c977855..ed4155a 100644
 +    case PL_COLOR_SYSTEM_BT_2020_C:  enc = "ITU-R BT.2020 YCbCr"; break;
 +    default:                         enc = "ITU-R BT.709 YCbCr";  break;
 +    }
-+    drm_object_set_property_enum(request, plane, "COLOR_ENCODING", enc);
-+    drm_object_set_property_enum(request, plane, "COLOR_RANGE",
-+                                 repr->levels == PL_COLOR_LEVELS_FULL ?
-+                                 "YCbCr full range" : "YCbCr limited range");
++    static bool warned_encoding;
++    if (drm_object_set_property_enum(request, plane, "COLOR_ENCODING", enc) == -EINVAL) {
++        if (!warned_encoding) {
++            mp_verbose(log, "Video plane has no COLOR_ENCODING %s, using BT.709.\n", enc);
++            warned_encoding = true;
++        }
++        drm_object_set_property_enum(request, plane, "COLOR_ENCODING", "ITU-R BT.709 YCbCr");
++    }
++    const char *range = repr->levels == PL_COLOR_LEVELS_FULL ?
++                        "YCbCr full range" : "YCbCr limited range";
++    static bool warned_range;
++    if (drm_object_set_property_enum(request, plane, "COLOR_RANGE", range) == -EINVAL) {
++        if (!warned_range) {
++            mp_verbose(log, "Video plane has no COLOR_RANGE %s, using limited.\n", range);
++            warned_range = true;
++        }
++        drm_object_set_property_enum(request, plane, "COLOR_RANGE", "YCbCr limited range");
++    }
 +}
 +
  static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
                           struct mp_rect *src, struct mp_rect *dst, bool newframe)
  {
-@@ -366,6 +382,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -385,6 +416,7 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "CRTC_W",  dstw);
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "CRTC_H",  dsth);
                  drm_object_set_property(request, p->ctx->drmprime_video_plane, "ZPOS",    0);
-+                set_plane_color(p->ctx->drmprime_video_plane, request, &hw_image->params.repr);
++                set_plane_color(hw->log, p->ctx->drmprime_video_plane, request, &hw_image->params.repr);
              } else {
                  ret = drmModeSetPlane(p->ctx->fd, p->ctx->drmprime_video_plane->id, p->ctx->crtc->id, next_frame.fb.fb_id, 0,
                                        MP_ALIGN_DOWN(p->dst.x0, 2), MP_ALIGN_DOWN(p->dst.y0, 2), dstw, dsth,

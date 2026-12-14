@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 40220dc9fb46d5e67c49adc4dca364a4c8f5f45a Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 16:13:49 +0000
-Subject: [PATCH 13/13] player: add --video-start-frames
+Subject: [PATCH 13/18] player: add --video-start-frames
 
 Playback starts as soon as 2 frames are decoded. A hardware decoder
 that is slower for the first frames of a stream than for the rest then
@@ -18,22 +18,22 @@ Assisted-by: LLM
 Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
  DOCS/man/options.rst | 10 ++++++++++
- options/options.c    |  1 +
+ options/options.c    |  2 ++
  options/options.h    |  1 +
  player/video.c       |  9 ++++++---
- 4 files changed, 18 insertions(+), 3 deletions(-)
+ 4 files changed, 19 insertions(+), 3 deletions(-)
 
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
-index a850ea0..03e314a 100644
+index a850ea0..12cf6df 100644
 --- a/DOCS/man/options.rst
 +++ b/DOCS/man/options.rst
 @@ -1251,6 +1251,16 @@ Video
          ``--vo=vdpau`` has its own code for the ``vo`` framedrop mode. Slight
          differences to other VOs are possible.
  
-+``--video-start-frames=<0-10>``
++``--video-start-frames=<2-10>``
 +    Decode this many frames before the first frame is shown after the start of
-+    playback or a seek (default: 0, which means 2). A hardware decoder that
++    playback or a seek (default: 2). A hardware decoder that
 +    is slower for the first frames of a stream than for the rest then has
 +    frames in hand instead of falling behind the display, which drops frames.
 +    The frames held take decoder surfaces (see ``--hwdec-extra-frames``).
@@ -45,17 +45,25 @@ index a850ea0..03e314a 100644
      Enable some things which tend to reduce video latency by 1 or 2 frames
      (default: no). Note that this option might be removed without notice once
 diff --git a/options/options.c b/options/options.c
-index 716c3e6..b1139ae 100644
+index 716c3e6..3ebe268 100644
 --- a/options/options.c
 +++ b/options/options.c
 @@ -809,6 +809,7 @@ static const m_option_t mp_opts[] = {
          {"decoder", 2},
          {"decoder+vo", 3})},
      {"video-latency-hacks", OPT_BOOL(video_latency_hacks)},
-+    {"video-start-frames", OPT_INT(video_start_frames), M_RANGE(0, 10)},
++    {"video-start-frames", OPT_INT(video_start_frames), M_RANGE(2, 10)},
  
      {"untimed", OPT_BOOL(untimed)},
  
+@@ -1038,6 +1039,7 @@ static const struct MPOpts mp_default_opts = {
+     .default_max_pts_correction = -1,
+     .initial_audio_sync = true,
+     .frame_dropping = 1,
++    .video_start_frames = 2,
+     .term_osd = 2,
+     .term_osd_bar_chars = "[-+-]",
+     .consolecontrols = true,
 diff --git a/options/options.h b/options/options.h
 index 12dafea..1a1561b 100644
 --- a/options/options.h
@@ -88,3 +96,6 @@ index 0e1ac29..d1c36cd 100644
  
      int req = vo_get_num_req_frames(mpctx->video_out);
      return MPCLAMP(req, min, MP_ARRAY_SIZE(mpctx->next_frames) - 1);
+-- 
+2.55.0
+

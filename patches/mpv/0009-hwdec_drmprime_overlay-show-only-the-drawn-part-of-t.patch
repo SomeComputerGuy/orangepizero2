@@ -1,4 +1,4 @@
-From ad8db6a01b8878514ff1f942468798019dfd850a Mon Sep 17 00:00:00 2001
+From 3849840961ff852ef4ce6da3d60ae17b91f72687 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Sun, 29 Nov 2026 09:02:23 +0000
 Subject: [PATCH 09/17] hwdec_drmprime_overlay: show only the drawn part of the
@@ -31,12 +31,12 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  video/out/gpu/osd.c                      |  25 +++++
  video/out/gpu/osd.h                      |   1 +
  video/out/gpu/video.c                    |  15 +++
- video/out/hwdec/hwdec_drmprime_overlay.c | 124 +++++++++++++++++++++++
- video/out/opengl/context_drm_egl.c       |  61 +++++++++++
- 7 files changed, 237 insertions(+)
+ video/out/hwdec/hwdec_drmprime_overlay.c | 122 +++++++++++++++++++++++
+ video/out/opengl/context_drm_egl.c       |  55 ++++++++++
+ 7 files changed, 229 insertions(+)
 
 diff --git a/video/out/drm_atomic.h b/video/out/drm_atomic.h
-index 499aa33319..a8b7670308 100644
+index 499aa3331..299d09532 100644
 --- a/video/out/drm_atomic.h
 +++ b/video/out/drm_atomic.h
 @@ -76,6 +76,13 @@ struct drm_atomic_context {
@@ -48,13 +48,13 @@ index 499aa33319..a8b7670308 100644
 +    bool draw_plane_not_whole;
 +    bool draw_plane_partial_disabled;
 +    bool draw_plane_empty_refused;
-+    int draw_plane_partial_crtc[4]; // x, y, w, h on the CRTC; w or h 0: nothing is drawn
++    int draw_plane_partial_crtc[2]; // w, h on the CRTC; w or h 0: nothing is drawn
 +
      struct drm_atomic_state old_state;
  };
  
 diff --git a/video/out/gpu/hwdec.h b/video/out/gpu/hwdec.h
-index 83222ec264..545baef865 100644
+index 83222ec26..545baef86 100644
 --- a/video/out/gpu/hwdec.h
 +++ b/video/out/gpu/hwdec.h
 @@ -129,6 +129,10 @@ struct ra_hwdec_driver {
@@ -69,7 +69,7 @@ index 83222ec264..545baef865 100644
  
  extern const struct ra_hwdec_driver *const ra_hwdec_drivers[];
 diff --git a/video/out/gpu/osd.c b/video/out/gpu/osd.c
-index 54861efaae..5bff4bcc5c 100644
+index 54861efaa..5bff4bcc5 100644
 --- a/video/out/gpu/osd.c
 +++ b/video/out/gpu/osd.c
 @@ -347,6 +347,31 @@ void mpgl_osd_generate(struct mpgl_osd *ctx, struct mp_osd_res res, double pts,
@@ -105,7 +105,7 @@ index 54861efaae..5bff4bcc5c 100644
  void mpgl_osd_resize(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode)
  {
 diff --git a/video/out/gpu/osd.h b/video/out/gpu/osd.h
-index 1b05e254f8..8cca0a94c6 100644
+index 1b05e254f..8cca0a94c 100644
 --- a/video/out/gpu/osd.h
 +++ b/video/out/gpu/osd.h
 @@ -21,5 +21,6 @@ void mpgl_osd_draw_finish(struct mpgl_osd *ctx, int index,
@@ -116,7 +116,7 @@ index 1b05e254f8..8cca0a94c6 100644
  
  #endif
 diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
-index c0a1be8d38..ae7d1ae0f0 100644
+index c0a1be8d3..ae7d1ae0f 100644
 --- a/video/out/gpu/video.c
 +++ b/video/out/gpu/video.c
 @@ -271,6 +271,7 @@ struct gl_video {
@@ -171,7 +171,7 @@ index c0a1be8d38..ae7d1ae0f0 100644
      res = mp_image_alloc(mpfmt, params.w, params.h);
      if (!res)
 diff --git a/video/out/hwdec/hwdec_drmprime_overlay.c b/video/out/hwdec/hwdec_drmprime_overlay.c
-index 89ca0ead0e..852513a426 100644
+index 89ca0ead0..a57215daa 100644
 --- a/video/out/hwdec/hwdec_drmprime_overlay.c
 +++ b/video/out/hwdec/hwdec_drmprime_overlay.c
 @@ -31,11 +31,13 @@
@@ -188,7 +188,7 @@ index 89ca0ead0e..852513a426 100644
  #include "video/mp_image.h"
  
  extern const struct m_sub_options drm_conf;
-@@ -65,8 +67,126 @@ struct priv {
+@@ -65,8 +67,124 @@ struct priv {
      uint32_t kept_handles[MAX_KEPT_HANDLES];
      int num_kept_handles;
      void *kept_pool; // the pool's AVHWFramesContext, as an identity only
@@ -250,10 +250,8 @@ index 89ca0ead0e..852513a426 100644
 +    if (vo_ctx) {
 +        vo_ctx->draw_plane_partial = !mp_rect_equals(&rc, &full);
 +        vo_ctx->draw_plane_rect_sent = true;
-+        vo_ctx->draw_plane_partial_crtc[0] = x0;
-+        vo_ctx->draw_plane_partial_crtc[1] = y0;
-+        vo_ctx->draw_plane_partial_crtc[2] = x1 - x0;
-+        vo_ctx->draw_plane_partial_crtc[3] = y1 - y0;
++        vo_ctx->draw_plane_partial_crtc[0] = x1 - x0;
++        vo_ctx->draw_plane_partial_crtc[1] = y1 - y0;
 +    }
 +}
 +
@@ -315,7 +313,7 @@ index 89ca0ead0e..852513a426 100644
  static void drop_kept_handles(struct priv *p, int num)
  {
      for (int n = 0; n < num; n++) {
-@@ -280,6 +400,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
+@@ -280,6 +398,8 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
      }
  
      set_current_frame(hw, &next_frame);
@@ -324,7 +322,7 @@ index 89ca0ead0e..852513a426 100644
      return 0;
  
   fail:
-@@ -496,6 +618,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
+@@ -496,6 +616,7 @@ const struct ra_hwdec_driver ra_hwdec_drmprime_overlay = {
      .device_type = AV_HWDEVICE_TYPE_DRM,
      .init = init_drmprime,
      .overlay_frame = overlay_frame,
@@ -332,7 +330,7 @@ index 89ca0ead0e..852513a426 100644
      .uninit = uninit,
  };
  
-@@ -507,6 +630,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
+@@ -507,6 +628,7 @@ const struct ra_hwdec_driver ra_hwdec_v4l2request_overlay = {
      .device_type = AV_HWDEVICE_TYPE_V4L2REQUEST,
      .init = init_v4l2request,
      .overlay_frame = overlay_frame,
@@ -341,7 +339,7 @@ index 89ca0ead0e..852513a426 100644
  };
  #endif
 diff --git a/video/out/opengl/context_drm_egl.c b/video/out/opengl/context_drm_egl.c
-index 3efcad2caf..143a12a188 100644
+index 3efcad2ca..42c5b9c6d 100644
 --- a/video/out/opengl/context_drm_egl.c
 +++ b/video/out/opengl/context_drm_egl.c
 @@ -309,6 +309,19 @@ static void update_framebuffer_from_bo(struct ra_ctx *ctx, struct gbm_bo *bo)
@@ -364,20 +362,14 @@ index 3efcad2caf..143a12a188 100644
  static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
  {
      struct vo_drm_state *drm = ctx->vo->drm;
-@@ -325,8 +338,56 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
+@@ -325,8 +338,50 @@ static void queue_flip(struct ra_ctx *ctx, struct gbm_frame *frame)
      if (set_hdr)
          flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
  
 +    bool partial = atomic_ctx->draw_plane_partial;
-+    bool empty = partial && (!atomic_ctx->draw_plane_partial_crtc[2] ||
-+                             !atomic_ctx->draw_plane_partial_crtc[3]);
++    bool empty = partial && (!atomic_ctx->draw_plane_partial_crtc[0] ||
++                             !atomic_ctx->draw_plane_partial_crtc[1]);
 +    bool sent = atomic_ctx->draw_plane_rect_sent;
-+    if (empty && atomic_ctx->draw_plane_empty_refused) {
-+        // Showing no draw plane was refused: show the whole plane instead.
-+        partial = false;
-+        empty = false;
-+        sent = false;
-+    }
 +    if (!sent && atomic_ctx->draw_plane_not_whole) {
 +        // The last successful flip left the plane not whole and no rect was
 +        // sent for this flip (e.g. the overlay ended): send the whole plane.

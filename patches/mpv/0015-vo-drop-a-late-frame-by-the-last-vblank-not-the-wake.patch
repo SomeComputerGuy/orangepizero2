@@ -1,4 +1,4 @@
-From 40133f1e5cf484a6eb5a59bbf0a9a87cab978d38 Mon Sep 17 00:00:00 2001
+From 5a39021819137ae780ee0b17757fc976e9a10ae9 Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 30 Nov 2026 23:41:28 +0000
 Subject: [PATCH 15/17] vo: drop a late frame by the last vblank, not the
@@ -27,7 +27,7 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
  1 file changed, 12 insertions(+), 1 deletion(-)
 
 diff --git a/video/out/vo.c b/video/out/vo.c
-index c9cde30478..f704edb11f 100644
+index c9cde3047..f704edb11 100644
 --- a/video/out/vo.c
 +++ b/video/out/vo.c
 @@ -149,6 +149,7 @@ struct vo_internal {
